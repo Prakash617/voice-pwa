@@ -1,0 +1,613 @@
+const TARGET_SAMPLE_RATE = 16000;
+const VAD_THRESHOLD = 0.018;
+const BARGE_IN_THRESHOLD = 0.055;
+const VAD_SILENCE_MS = 800;
+const VAD_MIN_SPEECH_MS = 300;
+const PRE_ROLL_CHUNKS = 3;
+
+const WORKLET_SRC = `
+class PcmCaptureProcessor extends AudioWorkletProcessor {
+  constructor(opts) {
+    super();
+    this.targetRate = opts.processorOptions?.targetRate || 16000;
+    this.ratio = sampleRate / this.targetRate;
+    this.pos = 0;
+    this.prev = 0;
+    this.chunkSize = Math.round(this.targetRate * 0.1);
+    this.buf = new Int16Array(this.chunkSize);
+    this.idx = 0;
+    this.sumSq = 0;
+    this.port.onmessage = (e) => {
+      if (e.data === 'flush' && this.idx > 0) this._emit();
+    };
+  }
+  _emit() {
+    const out = this.buf.slice(0, this.idx);
+    const rms = Math.sqrt(this.sumSq / this.idx);
+    this.port.postMessage({ pcm: out.buffer, rms }, [out.buffer]);
+    this.idx = 0;
+    this.sumSq = 0;
+  }
+  process(inputs) {
+    const ch = inputs[0]?.[0];
+    if (!ch || ch.length === 0) return true;
+    const len = ch.length;
+    let pos = this.pos;
+    while (pos < len - 1) {
+      const i0 = Math.floor(pos);
+      const frac = pos - i0;
+      const s0 = i0 < 0 ? this.prev : ch[i0];
+      const s1 = ch[i0 + 1];
+      let s = s0 + (s1 - s0) * frac;
+      if (s > 1) s = 1;
+      else if (s < -1) s = -1;
+      this.buf[this.idx++] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      this.sumSq += s * s;
+      if (this.idx === this.chunkSize) this._emit();
+      pos += this.ratio;
+    }
+    this.prev = ch[len - 1];
+    this.pos = pos - len;
+    return true;
+  }
+}
+registerProcessor('pcm-capture', PcmCaptureProcessor);
+`;
+
+const el = {
+  dot: document.getElementById('dot'),
+  status: document.getElementById('status'),
+  installBtn: document.getElementById('installBtn'),
+  resetBtn: document.getElementById('resetBtn'),
+  log: document.getElementById('log'),
+  stateLabel: document.getElementById('stateLabel'),
+  pttBtn: document.getElementById('pttBtn'),
+  vadToggle: document.getElementById('vadToggle'),
+  stopBtn: document.getElementById('stopBtn'),
+};
+
+let ws = null;
+let reconnectTimer = null;
+let pingTimer = null;
+let backoffMs = 1000;
+
+let audioCtx = null;
+let playAnalyser = null;
+let micStream = null;
+let micSource = null;
+let workletNode = null;
+let silentGain = null;
+let workletLoaded = false;
+let micInitPromise = null;
+
+let serverState = 'idle';
+let uiState = 'idle';
+let handsFree = false;
+let manualCapturing = false;
+let commitTimer = null;
+let pointerDownAt = 0;
+let wasCapturingOnDown = false;
+
+let vadSpeaking = false;
+let vadSilenceMs = 0;
+let vadSpeechMs = 0;
+let vadBargeFrames = 0;
+const preRoll = [];
+
+let playbackGen = 0;
+let decodeChain = Promise.resolve();
+let nextPlayTime = 0;
+let isPlaying = false;
+let audioStreamDone = true;
+const activeSources = new Set();
+let vizLevel = 0;
+let vizRaf = null;
+let activeAssistantEl = null;
+let deferredPrompt = null;
+
+function setConnection(state, text) {
+  el.dot.className = `dot ${state}`;
+  el.status.textContent = text;
+}
+
+function setUiState(next) {
+  uiState = next;
+  el.pttBtn.dataset.state = next;
+  const labels = {
+    idle: handsFree ? 'Hands-free ready' : 'Tap or hold to talk',
+    listening: manualCapturing ? 'Listening… release or tap to send' : 'Listening…',
+    transcribing: 'Transcribing…',
+    thinking: 'Thinking…',
+    speaking: 'Speaking… tap to interrupt',
+  };
+  el.stateLabel.textContent = navigator.onLine ? (labels[next] || next) : 'Offline — voice unavailable';
+  el.stopBtn.disabled = next === 'idle' && !isPlaying && !manualCapturing && !vadSpeaking;
+  if (next === 'idle') setLevel(0);
+}
+
+function setLevel(raw) {
+  vizLevel = vizLevel * 0.65 + Math.min(1, raw * 6) * 0.35;
+  el.pttBtn.style.setProperty('--level', vizLevel.toFixed(3));
+}
+
+function appendMsg(role, text) {
+  const div = document.createElement('div');
+  div.className = `msg ${role}`;
+  div.textContent = text;
+  el.log.appendChild(div);
+  el.log.scrollTop = el.log.scrollHeight;
+  return div;
+}
+
+function sendJson(payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+    return true;
+  }
+  return false;
+}
+
+function sendPcm(buf) {
+  if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 512000) {
+    ws.send(buf);
+  }
+}
+
+async function ensureAudio() {
+  if (!audioCtx) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    audioCtx = new AudioCtx();
+    playAnalyser = audioCtx.createAnalyser();
+    playAnalyser.fftSize = 256;
+    playAnalyser.connect(audioCtx.destination);
+  }
+  if (audioCtx.state === 'suspended') {
+    await audioCtx.resume();
+  }
+}
+
+async function ensureMic() {
+  await ensureAudio();
+  if (micStream && workletNode) return;
+  if (micInitPromise) return micInitPromise;
+  micInitPromise = (async () => {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error('Microphone access requires HTTPS or localhost.');
+    }
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+    if (!workletLoaded) {
+      const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'application/javascript' }));
+      try {
+        await audioCtx.audioWorklet.addModule(url);
+        workletLoaded = true;
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+    micSource = audioCtx.createMediaStreamSource(micStream);
+    workletNode = new AudioWorkletNode(audioCtx, 'pcm-capture', {
+      processorOptions: { targetRate: TARGET_SAMPLE_RATE },
+    });
+    silentGain = audioCtx.createGain();
+    silentGain.gain.value = 0;
+
+    workletNode.port.onmessage = ({ data }) => handleMicChunk(data.pcm, data.rms);
+    micSource.connect(workletNode);
+    workletNode.connect(silentGain);
+    silentGain.connect(audioCtx.destination);
+  })();
+  try {
+    await micInitPromise;
+  } finally {
+    micInitPromise = null;
+  }
+}
+
+function releaseMic() {
+  manualCapturing = false;
+  vadSpeaking = false;
+  preRoll.length = 0;
+  try { workletNode?.disconnect(); } catch {}
+  try { micSource?.disconnect(); } catch {}
+  try { silentGain?.disconnect(); } catch {}
+  micStream?.getTracks().forEach((t) => t.stop());
+  workletNode = null;
+  micSource = null;
+  silentGain = null;
+  micStream = null;
+  setLevel(0);
+}
+
+function handleMicChunk(pcm, rms) {
+  if (manualCapturing) {
+    setLevel(rms);
+    sendPcm(pcm);
+    return;
+  }
+  if (!handsFree || !ws || ws.readyState !== WebSocket.OPEN) return;
+
+  if (!vadSpeaking) {
+    if (isPlaying) {
+      if (rms >= BARGE_IN_THRESHOLD) {
+        vadBargeFrames++;
+        if (vadBargeFrames < 2) return;
+      } else {
+        vadBargeFrames = 0;
+        return;
+      }
+    }
+    if (rms >= VAD_THRESHOLD) {
+      vadSpeaking = true;
+      vadSilenceMs = 0;
+      vadSpeechMs = 100;
+      vadBargeFrames = 0;
+      stopPlayback();
+      sendJson({ type: 'start', sampleRate: TARGET_SAMPLE_RATE });
+      for (const chunk of preRoll) sendPcm(chunk);
+      preRoll.length = 0;
+      sendPcm(pcm);
+      setUiState('listening');
+      setLevel(rms);
+    } else {
+      preRoll.push(pcm);
+      if (preRoll.length > PRE_ROLL_CHUNKS) preRoll.shift();
+      if (!isPlaying) setLevel(rms * 0.35);
+    }
+    return;
+  }
+
+  sendPcm(pcm);
+  setLevel(rms);
+  if (rms >= VAD_THRESHOLD) {
+    vadSilenceMs = 0;
+    vadSpeechMs += 100;
+  } else {
+    vadSilenceMs += 100;
+    if (vadSilenceMs >= VAD_SILENCE_MS) {
+      vadSpeaking = false;
+      vadSilenceMs = 0;
+      if (vadSpeechMs >= VAD_MIN_SPEECH_MS) {
+        sendJson({ type: 'commit' });
+      } else {
+        sendJson({ type: 'interrupt' });
+        setUiState('idle');
+      }
+      vadSpeechMs = 0;
+    }
+  }
+}
+
+function startPlaybackVisualizer() {
+  if (vizRaf || !playAnalyser) return;
+  const samples = new Uint8Array(playAnalyser.fftSize);
+  const tick = () => {
+    if (!isPlaying || manualCapturing || vadSpeaking) {
+      vizRaf = null;
+      return;
+    }
+    playAnalyser.getByteTimeDomainData(samples);
+    let sum = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const v = (samples[i] - 128) / 128;
+      sum += v * v;
+    }
+    setLevel(Math.sqrt(sum / samples.length));
+    vizRaf = requestAnimationFrame(tick);
+  };
+  vizRaf = requestAnimationFrame(tick);
+}
+
+function enqueueAudio(arrayBuffer) {
+  const gen = playbackGen;
+  decodeChain = decodeChain.then(async () => {
+    if (gen !== playbackGen) return;
+    await ensureAudio();
+    const decoded = await audioCtx.decodeAudioData(arrayBuffer.slice(0));
+    if (gen !== playbackGen) return;
+
+    const src = audioCtx.createBufferSource();
+    src.buffer = decoded;
+    src.connect(playAnalyser);
+    const startAt = Math.max(audioCtx.currentTime + 0.015, nextPlayTime);
+    nextPlayTime = startAt + decoded.duration;
+    activeSources.add(src);
+    isPlaying = true;
+    setUiState('speaking');
+    startPlaybackVisualizer();
+
+    src.onended = () => {
+      activeSources.delete(src);
+      if (gen === playbackGen && activeSources.size === 0 && audioStreamDone) {
+        isPlaying = false;
+        nextPlayTime = 0;
+        if (serverState === 'idle') setUiState('idle');
+      }
+    };
+    src.start(startAt);
+  }).catch(() => {});
+}
+
+function stopPlayback() {
+  playbackGen++;
+  for (const src of activeSources) {
+    try { src.onended = null; src.stop(); } catch {}
+  }
+  activeSources.clear();
+  isPlaying = false;
+  audioStreamDone = true;
+  nextPlayTime = 0;
+  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+}
+
+function speakFallback(text) {
+  if (!('speechSynthesis' in window) || !text) return;
+  const u = new SpeechSynthesisUtterance(text);
+  u.onstart = () => setUiState('speaking');
+  u.onend = () => {
+    if (!window.speechSynthesis.speaking && serverState === 'idle') setUiState('idle');
+  };
+  window.speechSynthesis.speak(u);
+}
+
+async function startManualCapture() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    appendMsg('error', 'Not connected to voice server.');
+    return;
+  }
+  if (commitTimer) {
+    clearTimeout(commitTimer);
+    commitTimer = null;
+  }
+  try {
+    await ensureMic();
+  } catch (err) {
+    appendMsg('error', err.message || 'Microphone permission denied.');
+    return;
+  }
+  stopPlayback();
+  activeAssistantEl = null;
+  manualCapturing = true;
+  sendJson({ type: 'start', sampleRate: TARGET_SAMPLE_RATE });
+  setUiState('listening');
+}
+
+function stopManualCapture(commit = true) {
+  if (!manualCapturing || commitTimer) return;
+  workletNode?.port.postMessage('flush');
+  commitTimer = setTimeout(() => {
+    commitTimer = null;
+    manualCapturing = false;
+    sendJson({ type: commit ? 'commit' : 'interrupt' });
+    if (!commit) setUiState('idle');
+  }, 40);
+}
+
+function interruptAll() {
+  stopPlayback();
+  if (manualCapturing) {
+    stopManualCapture(false);
+  } else {
+    vadSpeaking = false;
+    sendJson({ type: 'interrupt' });
+    setUiState('idle');
+  }
+}
+
+function handleServerMessage(msg) {
+  switch (msg.type) {
+    case 'state':
+      serverState = msg.state;
+      if (msg.state === 'idle' && isPlaying) return;
+      if (!manualCapturing && !vadSpeaking) setUiState(msg.state);
+      break;
+    case 'transcript':
+      if (msg.role === 'user') {
+        activeAssistantEl = null;
+        appendMsg('user', msg.text);
+      } else if (msg.role === 'assistant') {
+        if (activeAssistantEl) {
+          activeAssistantEl.textContent = msg.text;
+          activeAssistantEl = null;
+        } else {
+          appendMsg('assistant', msg.text);
+        }
+      }
+      break;
+    case 'assistant_delta':
+      if (!activeAssistantEl) activeAssistantEl = appendMsg('assistant', '');
+      activeAssistantEl.textContent += msg.text;
+      el.log.scrollTop = el.log.scrollHeight;
+      break;
+    case 'audio_start':
+      audioStreamDone = false;
+      break;
+    case 'audio_end': {
+      audioStreamDone = true;
+      const gen = playbackGen;
+      decodeChain = decodeChain.then(() => {
+        if (gen === playbackGen && activeSources.size === 0) {
+          isPlaying = false;
+          nextPlayTime = 0;
+          if (serverState === 'idle') setUiState('idle');
+        }
+      });
+      break;
+    }
+    case 'tts_fallback':
+      speakFallback(msg.text);
+      break;
+    case 'error':
+      appendMsg('error', msg.message || 'Server error');
+      break;
+    default:
+      break;
+  }
+}
+
+function connectWs() {
+  clearTimeout(reconnectTimer);
+  clearInterval(pingTimer);
+  if (!navigator.onLine) {
+    setConnection('offline', 'Offline');
+    setUiState('idle');
+    return;
+  }
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const socket = new WebSocket(`${proto}//${location.host}/ws/voice`);
+  socket.binaryType = 'arraybuffer';
+  ws = socket;
+  setConnection('', 'Connecting');
+
+  socket.onopen = () => {
+    backoffMs = 1000;
+    setConnection('online', 'Connected');
+    setUiState(uiState);
+    pingTimer = setInterval(() => sendJson({ type: 'ping' }), 25000);
+  };
+
+  socket.onmessage = (ev) => {
+    if (ev.data instanceof ArrayBuffer) {
+      enqueueAudio(ev.data);
+      return;
+    }
+    try {
+      handleServerMessage(JSON.parse(ev.data));
+    } catch {}
+  };
+
+  socket.onclose = () => {
+    clearInterval(pingTimer);
+    clearTimeout(commitTimer);
+    commitTimer = null;
+    if (ws === socket) ws = null;
+    manualCapturing = false;
+    vadSpeaking = false;
+    setConnection('offline', navigator.onLine ? 'Reconnecting' : 'Offline');
+    if (navigator.onLine) {
+      reconnectTimer = setTimeout(connectWs, backoffMs);
+      backoffMs = Math.min(10000, backoffMs * 2);
+    }
+  };
+
+  socket.onerror = () => socket.close();
+}
+
+el.pttBtn.addEventListener('pointerdown', async (e) => {
+  e.preventDefault();
+  el.pttBtn.setPointerCapture?.(e.pointerId);
+  if (handsFree) {
+    if (isPlaying || serverState !== 'idle' || vadSpeaking) interruptAll();
+    return;
+  }
+  pointerDownAt = performance.now();
+  wasCapturingOnDown = manualCapturing;
+  if (!manualCapturing) await startManualCapture();
+});
+
+el.pttBtn.addEventListener('pointerup', (e) => {
+  e.preventDefault();
+  if (handsFree) return;
+  const heldMs = performance.now() - pointerDownAt;
+  if (wasCapturingOnDown || heldMs >= 250) {
+    stopManualCapture(true);
+  }
+});
+
+el.pttBtn.addEventListener('pointercancel', () => {
+  if (!handsFree && manualCapturing) stopManualCapture(true);
+});
+
+el.vadToggle.addEventListener('click', async () => {
+  if (!handsFree) {
+    try {
+      await ensureMic();
+      handsFree = true;
+      el.vadToggle.setAttribute('aria-pressed', 'true');
+      el.vadToggle.classList.add('active-pill');
+      el.vadToggle.textContent = 'Hands-Free: On';
+      setUiState('idle');
+    } catch (err) {
+      appendMsg('error', err.message || 'Microphone permission denied.');
+    }
+  } else {
+    handsFree = false;
+    if (vadSpeaking) interruptAll();
+    releaseMic();
+    el.vadToggle.setAttribute('aria-pressed', 'false');
+    el.vadToggle.classList.remove('active-pill');
+    el.vadToggle.textContent = 'Hands-Free';
+    setUiState('idle');
+  }
+});
+
+el.stopBtn.addEventListener('click', interruptAll);
+
+el.resetBtn.addEventListener('click', () => {
+  stopPlayback();
+  el.log.replaceChildren();
+  activeAssistantEl = null;
+  sendJson({ type: 'reset' });
+  setUiState('idle');
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' && !e.repeat && !handsFree && e.target === document.body) {
+    e.preventDefault();
+    startManualCapture();
+  } else if (e.code === 'Escape') {
+    interruptAll();
+  }
+});
+
+window.addEventListener('keyup', (e) => {
+  if (e.code === 'Space' && !handsFree && manualCapturing) {
+    e.preventDefault();
+    stopManualCapture(true);
+  }
+});
+
+window.addEventListener('online', () => {
+  backoffMs = 1000;
+  connectWs();
+});
+
+window.addEventListener('offline', () => {
+  setConnection('offline', 'Offline');
+  setUiState('idle');
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && !handsFree && !manualCapturing) releaseMic();
+});
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredPrompt = e;
+  el.installBtn.hidden = false;
+});
+
+el.installBtn.addEventListener('click', async () => {
+  if (!deferredPrompt) return;
+  deferredPrompt.prompt();
+  await deferredPrompt.userChoice;
+  deferredPrompt = null;
+  el.installBtn.hidden = true;
+});
+
+window.addEventListener('appinstalled', () => {
+  deferredPrompt = null;
+  el.installBtn.hidden = true;
+});
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
+
+connectWs();
