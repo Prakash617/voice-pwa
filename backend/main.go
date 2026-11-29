@@ -240,7 +240,7 @@ func llmResponse(userText string, history []historyItem) (string, error) {
 
 func (s *voiceSession) synthesizeTTS(text string) ([]byte, error) {
 	if groqAPIKey == "" {
-		return silenceWAV(0.5, defaultSampleRate), nil
+		return nil, fmt.Errorf("GROQ_API_KEY not set")
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"model":           ttsModel,
@@ -253,11 +253,12 @@ func (s *voiceSession) synthesizeTTS(text string) ([]byte, error) {
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return silenceWAV(0.5, defaultSampleRate), nil
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return silenceWAV(0.5, defaultSampleRate), nil
+		b, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("tts: %s: %s", resp.Status, string(b))
 	}
 	return io.ReadAll(resp.Body)
 }
@@ -266,10 +267,12 @@ func (s *voiceSession) processTurn(pcm []byte, sampleRate int) {
 	s.signalTurn()
 	defer func() { <-s.turnChan }()
 
+	s.setState("transcribing")
 	wav := pcm16ToWAV(pcm, sampleRate)
 	transcript, err := transcribeGroq(wav)
 	if err != nil {
 		log.Printf("STT error: %v", err)
+		s.sendJSON(map[string]any{"type": "error", "message": "Transcription failed: " + err.Error()})
 		s.setState("idle")
 		return
 	}
@@ -284,6 +287,7 @@ func (s *voiceSession) processTurn(pcm []byte, sampleRate int) {
 
 	s.sendJSON(map[string]any{"type": "transcript", "role": "user", "text": transcript})
 
+	s.setState("thinking")
 	reply, _ := llmResponse(transcript, s.history)
 	s.history = append(s.history, historyItem{Role: "user", Content: transcript}, historyItem{Role: "assistant", Content: reply})
 	if len(s.history) > 20 {
@@ -292,23 +296,21 @@ func (s *voiceSession) processTurn(pcm []byte, sampleRate int) {
 
 	s.sendJSON(map[string]any{"type": "transcript", "role": "assistant", "text": reply})
 
-	ttsAudio, _ := s.synthesizeTTS(reply)
-	s.setState("speaking")
-	s.sendJSON(map[string]any{"type": "audio_start", "format": "wav"})
-
-	for offset := 0; offset < len(ttsAudio); offset += ttsChunkBytes {
-		end := offset + ttsChunkBytes
-		if end > len(ttsAudio) {
-			end = len(ttsAudio)
+	ttsAudio, err := s.synthesizeTTS(reply)
+	if err != nil || len(ttsAudio) == 0 {
+		if err != nil && groqAPIKey != "" {
+			log.Printf("TTS error (falling back to browser speech): %v", err)
 		}
-		chunk := ttsAudio[offset:end]
-		s.sendJSON(map[string]any{
-			"type":   "audio",
-			"format": "wav",
-			"data":   base64.StdEncoding.EncodeToString(chunk),
-		})
+		s.sendJSON(map[string]any{"type": "tts_fallback", "text": reply})
+		s.setState("idle")
+		return
 	}
 
+	s.setState("speaking")
+	s.sendJSON(map[string]any{"type": "audio_start", "format": "wav"})
+	if err := s.ws.WriteMessage(websocket.BinaryMessage, ttsAudio); err != nil {
+		log.Printf("WS audio write error: %v", err)
+	}
 	s.sendJSON(map[string]any{"type": "audio_end"})
 	s.setState("idle")
 }
@@ -361,7 +363,7 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 			pcm := session.audioBuf
 			session.audioBuf = nil
 			session.capturing = false
-			minBytes := session.sampleRate * 2 * int(minAudioSeconds*10)
+			minBytes := int(float64(session.sampleRate) * 2 * minAudioSeconds)
 			if len(pcm) < minBytes {
 				session.setState("idle")
 				continue
@@ -574,6 +576,7 @@ func main() {
 
 	mux.HandleFunc("/health", healthHandler)
 	mux.HandleFunc("/ws", wsHandler)
+	mux.HandleFunc("/ws/voice", wsHandler)
 	mux.HandleFunc("/download/info", infoHandler)
 	mux.HandleFunc("/download", downloadHandler)
 	mux.Handle("/downloads/", http.StripPrefix("/downloads/", http.FileServer(http.Dir(downloadDir))))
