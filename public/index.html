@@ -152,6 +152,35 @@
     }
     #pttBtn svg { width: 30px; height: 30px; fill: currentColor; pointer-events: none; }
     .active-pill { border-color: var(--listen); color: var(--listen); }
+    .text-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+    }
+    #textInput {
+      flex: 1;
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 10px 14px;
+      font: inherit;
+      font-size: 14px;
+      outline: none;
+      transition: border-color 0.15s;
+    }
+    #textInput:focus { border-color: var(--accent); }
+    #textInput::placeholder { color: var(--muted); }
+    #sendBtn {
+      padding: 10px 16px;
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 500;
+    }
+    #sendBtn:hover:not(:disabled) {
+      background: rgba(56, 189, 248, 0.12);
+    }
   </style>
 </head>
 <body>
@@ -170,6 +199,10 @@
   <main id="log" aria-live="polite"></main>
 
   <footer>
+    <form id="textForm" class="text-bar" autocomplete="off">
+      <input id="textInput" type="text" placeholder="Type a message to Hermes…" aria-label="Message Hermes">
+      <button id="sendBtn" type="submit">Send</button>
+    </form>
     <div id="stateLabel">Tap or hold to talk</div>
     <div class="dock">
       <button id="vadToggle" type="button" aria-pressed="false">Hands-Free</button>

@@ -64,6 +64,9 @@ const el = {
   pttBtn: document.getElementById('pttBtn'),
   vadToggle: document.getElementById('vadToggle'),
   stopBtn: document.getElementById('stopBtn'),
+  textForm: document.getElementById('textForm'),
+  textInput: document.getElementById('textInput'),
+  sendBtn: document.getElementById('sendBtn'),
 };
 
 let ws = null;
@@ -548,6 +551,23 @@ el.vadToggle.addEventListener('click', async () => {
 });
 
 el.stopBtn.addEventListener('click', interruptAll);
+
+el.textForm?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const text = (el.textInput?.value || '').trim();
+  if (!text) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    appendMsg('error', 'Not connected to voice server.');
+    return;
+  }
+  try { await ensureAudio(); } catch {}
+  stopPlayback();
+  if (manualCapturing) stopManualCapture(false);
+  vadSpeaking = false;
+  activeAssistantEl = null;
+  el.textInput.value = '';
+  sendJson({ type: 'text', text });
+});
 
 el.resetBtn.addEventListener('click', () => {
   stopPlayback();

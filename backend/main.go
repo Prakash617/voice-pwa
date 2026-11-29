@@ -336,6 +336,60 @@ func (s *voiceSession) synthesizeTTS(text string) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
+func (s *voiceSession) processTextTurn(transcript string, speak bool) {
+	transcript = strings.TrimSpace(transcript)
+	if transcript == "" {
+		s.setState("idle")
+		return
+	}
+
+	s.sendJSON(map[string]any{"type": "transcript", "role": "user", "text": transcript})
+
+	s.setState("thinking")
+	var reply string
+	var err error
+	if hermesAPIURL != "" {
+		reply, err = hermesResponse(transcript, s.sessionID)
+		if err != nil {
+			log.Printf("Hermes error: %v", err)
+			s.sendJSON(map[string]any{"type": "error", "message": "Hermes error: " + err.Error()})
+			s.setState("idle")
+			return
+		}
+	} else {
+		reply, _ = llmResponse(transcript, s.history)
+	}
+	s.history = append(s.history, historyItem{Role: "user", Content: transcript}, historyItem{Role: "assistant", Content: reply})
+	if len(s.history) > 20 {
+		s.history = s.history[len(s.history)-20:]
+	}
+
+	s.sendJSON(map[string]any{"type": "transcript", "role": "assistant", "text": reply})
+
+	if !speak {
+		s.setState("idle")
+		return
+	}
+
+	ttsAudio, err := s.synthesizeTTS(reply)
+	if err != nil || len(ttsAudio) == 0 {
+		if err != nil && groqAPIKey != "" {
+			log.Printf("TTS error (falling back to browser speech): %v", err)
+		}
+		s.sendJSON(map[string]any{"type": "tts_fallback", "text": sanitizeForTTS(reply)})
+		s.setState("idle")
+		return
+	}
+
+	s.setState("speaking")
+	s.sendJSON(map[string]any{"type": "audio_start", "format": "wav"})
+	if err := s.ws.WriteMessage(websocket.BinaryMessage, ttsAudio); err != nil {
+		log.Printf("WS audio write error: %v", err)
+	}
+	s.sendJSON(map[string]any{"type": "audio_end"})
+	s.setState("idle")
+}
+
 func (s *voiceSession) processTurn(pcm []byte, sampleRate int) {
 	s.signalTurn()
 	defer func() { <-s.turnChan }()
@@ -358,45 +412,7 @@ func (s *voiceSession) processTurn(pcm []byte, sampleRate int) {
 		}
 	}
 
-	s.sendJSON(map[string]any{"type": "transcript", "role": "user", "text": transcript})
-
-	s.setState("thinking")
-	var reply string
-	if hermesAPIURL != "" {
-		reply, err = hermesResponse(transcript, s.sessionID)
-		if err != nil {
-			log.Printf("Hermes error: %v", err)
-			s.sendJSON(map[string]any{"type": "error", "message": "Hermes error: " + err.Error()})
-			s.setState("idle")
-			return
-		}
-	} else {
-		reply, _ = llmResponse(transcript, s.history)
-	}
-	s.history = append(s.history, historyItem{Role: "user", Content: transcript}, historyItem{Role: "assistant", Content: reply})
-	if len(s.history) > 20 {
-		s.history = s.history[len(s.history)-20:]
-	}
-
-	s.sendJSON(map[string]any{"type": "transcript", "role": "assistant", "text": reply})
-
-	ttsAudio, err := s.synthesizeTTS(reply)
-	if err != nil || len(ttsAudio) == 0 {
-		if err != nil && groqAPIKey != "" {
-			log.Printf("TTS error (falling back to browser speech): %v", err)
-		}
-		s.sendJSON(map[string]any{"type": "tts_fallback", "text": sanitizeForTTS(reply)})
-		s.setState("idle")
-		return
-	}
-
-	s.setState("speaking")
-	s.sendJSON(map[string]any{"type": "audio_start", "format": "wav"})
-	if err := s.ws.WriteMessage(websocket.BinaryMessage, ttsAudio); err != nil {
-		log.Printf("WS audio write error: %v", err)
-	}
-	s.sendJSON(map[string]any{"type": "audio_end"})
-	s.setState("idle")
+	s.processTextTurn(transcript, true)
 }
 
 func wsHandler(w http.ResponseWriter, r *http.Request) {
@@ -453,6 +469,21 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			session.processTurn(pcm, session.sampleRate)
+		case "text":
+			text, _ := data["text"].(string)
+			text = strings.TrimSpace(text)
+			if text == "" {
+				continue
+			}
+			speak := true
+			if v, ok := data["speak"].(bool); ok {
+				speak = v
+			}
+			session.capturing = false
+			session.audioBuf = nil
+			session.signalTurn()
+			session.processTextTurn(text, speak)
+			<-session.turnChan
 		case "interrupt":
 			session.capturing = false
 			session.audioBuf = nil
