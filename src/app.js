@@ -67,6 +67,7 @@ const el = {
   textForm: document.getElementById('textForm'),
   textInput: document.getElementById('textInput'),
   sendBtn: document.getElementById('sendBtn'),
+  ttsToggle: document.getElementById('ttsToggle'),
 };
 
 let ws = null;
@@ -107,6 +108,9 @@ let vizLevel = 0;
 let vizRaf = null;
 let activeAssistantEl = null;
 let deferredPrompt = null;
+let speakTextReplies = false;
+const toolEls = new Map();
+const approvalEls = new Map();
 
 function setConnection(state, text) {
   el.dot.className = `dot ${state}`;
@@ -446,6 +450,68 @@ function handleServerMessage(msg) {
     case 'tts_fallback':
       speakFallback(msg.text);
       break;
+    case 'system':
+      appendMsg('system', msg.text || '');
+      break;
+    case 'tool': {
+      const id = msg.tool_call_id || `${msg.tool}-${Date.now()}`;
+      if (msg.status === 'started') {
+        const label = msg.preview ? `⚙ ${msg.tool}: ${msg.preview}` : `⚙ ${msg.tool}…`;
+        const div = appendMsg('tool', label);
+        toolEls.set(id, div);
+      } else {
+        const div = toolEls.get(id);
+        if (div) {
+          div.classList.add(msg.error ? 'failed' : 'done');
+          div.textContent = div.textContent.replace(/^⚙/, msg.error ? '✗' : '✓');
+          toolEls.delete(id);
+        }
+      }
+      break;
+    }
+    case 'approval_request': {
+      const card = document.createElement('div');
+      card.className = 'msg approval';
+      const title = document.createElement('div');
+      title.textContent = msg.description || 'Hermes requests approval to run a command:';
+      card.appendChild(title);
+      if (msg.command) {
+        const pre = document.createElement('div');
+        pre.className = 'approval-cmd';
+        pre.textContent = msg.command;
+        card.appendChild(pre);
+      }
+      const actions = document.createElement('div');
+      actions.className = 'approval-actions';
+      const choices = Array.isArray(msg.choices) && msg.choices.length ? msg.choices : ['once', 'session', 'deny'];
+      for (const ch of choices) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = ch.charAt(0).toUpperCase() + ch.slice(1);
+        btn.className = ch === 'deny' ? 'deny' : 'allow';
+        btn.addEventListener('click', () => {
+          sendJson({ type: 'approval', run_id: msg.run_id, request_id: msg.request_id || '', choice: ch });
+          actions.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+        });
+        actions.appendChild(btn);
+      }
+      card.appendChild(actions);
+      el.log.appendChild(card);
+      el.log.scrollTop = el.log.scrollHeight;
+      if (msg.request_id) approvalEls.set(msg.request_id, card);
+      break;
+    }
+    case 'approval_resolved': {
+      const card = msg.request_id ? approvalEls.get(msg.request_id) : null;
+      if (card) {
+        const note = document.createElement('div');
+        note.style.cssText = 'margin-top:6px;font-size:12px;color:var(--muted)';
+        note.textContent = `Decision: ${msg.choice}`;
+        card.appendChild(note);
+        approvalEls.delete(msg.request_id);
+      }
+      break;
+    }
     case 'error':
       appendMsg('error', msg.message || 'Server error');
       break;
@@ -552,21 +618,42 @@ el.vadToggle.addEventListener('click', async () => {
 
 el.stopBtn.addEventListener('click', interruptAll);
 
-el.textForm?.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const text = (el.textInput?.value || '').trim();
+async function sendTextMessage(text) {
+  text = (text || '').trim();
   if (!text) return;
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     appendMsg('error', 'Not connected to voice server.');
     return;
   }
-  try { await ensureAudio(); } catch {}
+  if (speakTextReplies) {
+    try { await ensureAudio(); } catch {}
+  }
   stopPlayback();
   if (manualCapturing) stopManualCapture(false);
   vadSpeaking = false;
   activeAssistantEl = null;
-  el.textInput.value = '';
-  sendJson({ type: 'text', text });
+  sendJson({ type: 'text', text, speak: speakTextReplies });
+}
+
+el.textForm?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const text = el.textInput?.value || '';
+  if (el.textInput) el.textInput.value = '';
+  await sendTextMessage(text);
+});
+
+document.querySelectorAll('.cmd-chip').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const cmd = btn.dataset.cmd;
+    if (cmd) sendTextMessage(cmd);
+  });
+});
+
+el.ttsToggle?.addEventListener('click', () => {
+  speakTextReplies = !speakTextReplies;
+  el.ttsToggle.setAttribute('aria-pressed', String(speakTextReplies));
+  el.ttsToggle.classList.toggle('active-pill', speakTextReplies);
+  el.ttsToggle.textContent = speakTextReplies ? 'Speak Text: On' : 'Speak Text: Off';
 });
 
 el.resetBtn.addEventListener('click', () => {

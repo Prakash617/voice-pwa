@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -32,13 +34,14 @@ const (
 )
 
 var (
-	groqAPIKey   string
-	hermesAPIURL string
-	hermesAPIKey string
-	hermesModel  string
-	httpClient   *http.Client
-	hermesClient *http.Client
-	upgrader     = websocket.Upgrader{
+	groqAPIKey       string
+	hermesAPIURL     string
+	hermesAPIKey     string
+	hermesModel      string
+	hermesSessionKey string
+	httpClient       *http.Client
+	hermesStreamHTTP *http.Client
+	upgrader         = websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool { return true },
 	}
 )
@@ -50,26 +53,25 @@ type historyItem struct {
 
 type voiceSession struct {
 	ws         *websocket.Conn
-	sessionID  string
+	wsMu       sync.Mutex
+	mu         sync.Mutex
+	sessionKey string
 	state      string
 	capturing  bool
 	sampleRate int
 	audioBuf   []byte
 	history    []historyItem
-	turnChan   chan struct{}
-}
 
-func newSessionID() string {
-	return fmt.Sprintf("voice-pwa-%d", time.Now().UnixNano())
+	activeRunID string
+	runCancel   context.CancelFunc
 }
 
 func newVoiceSession(ws *websocket.Conn) *voiceSession {
 	return &voiceSession{
 		ws:         ws,
-		sessionID:  newSessionID(),
+		sessionKey: hermesSessionKey,
 		state:      "idle",
 		sampleRate: defaultSampleRate,
-		turnChan:   make(chan struct{}, 1),
 	}
 }
 
@@ -78,33 +80,53 @@ func (s *voiceSession) sendJSON(payload any) error {
 	if err != nil {
 		return err
 	}
+	s.wsMu.Lock()
+	defer s.wsMu.Unlock()
 	return s.ws.WriteMessage(websocket.TextMessage, buf)
 }
 
+func (s *voiceSession) sendBinary(data []byte) error {
+	s.wsMu.Lock()
+	defer s.wsMu.Unlock()
+	return s.ws.WriteMessage(websocket.BinaryMessage, data)
+}
+
 func (s *voiceSession) setState(state string) error {
+	s.mu.Lock()
 	if s.state == state {
+		s.mu.Unlock()
 		return nil
 	}
 	s.state = state
+	s.mu.Unlock()
 	return s.sendJSON(map[string]any{"type": "state", "state": state})
 }
 
-func (s *voiceSession) cancelTurn() {
-	select {
-	case <-s.turnChan:
-	default:
-	}
+func (s *voiceSession) getActiveRun() (string, context.CancelFunc) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.activeRunID, s.runCancel
 }
 
-func (s *voiceSession) signalTurn() {
-	select {
-	case s.turnChan <- struct{}{}:
-	default:
+func (s *voiceSession) setActiveRun(runID string, cancel context.CancelFunc) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.activeRunID = runID
+	s.runCancel = cancel
+}
+
+func (s *voiceSession) clearActiveRun(runID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeRunID == runID {
+		s.activeRunID = ""
+		s.runCancel = nil
 	}
 }
 
 func (s *voiceSession) handleStart(msg map[string]any) error {
-	s.cancelTurn()
+	s.stopActiveRun()
+	s.mu.Lock()
 	s.audioBuf = nil
 	s.capturing = true
 	if v, ok := msg["sampleRate"]; ok {
@@ -112,10 +134,13 @@ func (s *voiceSession) handleStart(msg map[string]any) error {
 			s.sampleRate = int(f)
 		}
 	}
+	s.mu.Unlock()
 	return s.setState("listening")
 }
 
 func (s *voiceSession) appendPCM(chunk []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if !s.capturing || len(chunk) == 0 {
 		return
 	}
@@ -143,12 +168,6 @@ func pcm16ToWAV(pcm []byte, sampleRate int) []byte {
 	copy(header[36:40], []byte("data"))
 	binary.LittleEndian.PutUint32(header[40:44], uint32(dataSize))
 	return append(header, pcm...)
-}
-
-func silenceWAV(durationSec float64, sampleRate int) []byte {
-	numSamples := int(float64(sampleRate) * durationSec)
-	pcm := make([]byte, numSamples*2)
-	return pcm16ToWAV(pcm, sampleRate)
 }
 
 func transcribeGroq(wavBytes []byte) (string, error) {
@@ -196,7 +215,7 @@ func llmResponse(userText string, history []historyItem) (string, error) {
 		return "Echo: " + userText, nil
 	}
 	messages := []map[string]string{
-		{"role": "system", "content": "You are a concise voice assistant. Briefly acknowledge and echo back the user's message in a single natural spoken sentence without markdown."},
+		{"role": "system", "content": "You are a concise voice assistant. Reply naturally without markdown."},
 	}
 	start := len(history) - 10
 	if start < 0 {
@@ -211,7 +230,7 @@ func llmResponse(userText string, history []historyItem) (string, error) {
 		"model":       llmModel,
 		"messages":    messages,
 		"temperature": 0.3,
-		"max_tokens":  120,
+		"max_tokens":  180,
 	})
 
 	req, _ := http.NewRequestWithContext(context.Background(), "POST", baseURL+"/chat/completions", bytes.NewReader(payload))
@@ -242,59 +261,271 @@ func llmResponse(userText string, history []historyItem) (string, error) {
 	return "Echo: " + userText, nil
 }
 
-func hermesResponse(userText string, sessionID string) (string, error) {
-	payload, _ := json.Marshal(map[string]any{
-		"model": hermesModel,
-		"messages": []map[string]string{
-			{
-				"role":    "system",
-				"content": "You are responding over a live voice call. Keep replies concise, natural, and spoken-friendly without markdown formatting, code blocks, or bullet lists unless asked.",
-			},
-			{
-				"role":    "user",
-				"content": userText,
-			},
-		},
-	})
+// ---------- Hermes Gateway /v1/runs Control API ----------
 
-	req, err := http.NewRequestWithContext(context.Background(), "POST", hermesAPIURL+"/chat/completions", bytes.NewReader(payload))
+func hermesRequest(ctx context.Context, method, path string, body any, sessionKey string) (*http.Request, error) {
+	var reader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		reader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, hermesAPIURL+path, reader)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if hermesAPIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+hermesAPIKey)
 	}
-	if sessionID != "" {
-		req.Header.Set("X-Hermes-Session-Id", sessionID)
+	if sessionKey != "" {
+		req.Header.Set("X-Hermes-Session-Key", sessionKey)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return req, nil
+}
 
-	resp, err := hermesClient.Do(req)
+func hermesCreateRun(ctx context.Context, inputText, sessionKey string) (string, error) {
+	body := map[string]any{
+		"input": inputText,
+	}
+	if hermesModel != "" {
+		body["model"] = hermesModel
+	}
+	req, err := hermesRequest(ctx, "POST", "/runs", body, sessionKey)
 	if err != nil {
 		return "", err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(resp.Body)
+		return "", fmt.Errorf("hermes run create: %s: %s", resp.Status, strings.TrimSpace(string(b)))
+	}
+	var out struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", err
+	}
+	if out.RunID == "" {
+		return "", fmt.Errorf("hermes returned empty run_id")
+	}
+	return out.RunID, nil
+}
+
+func hermesStopRun(runID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := hermesRequest(ctx, "POST", "/runs/"+runID+"/stop", map[string]any{}, "")
+	if err != nil {
+		return err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return nil
+}
+
+func hermesSteerRun(runID, text string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := hermesRequest(ctx, "POST", "/runs/"+runID+"/steer", map[string]any{"input": text}, "")
+	if err != nil {
+		return err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("steer failed (%s): %s", resp.Status, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+func hermesApproveRun(runID, choice, requestID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	payload := map[string]any{"choice": choice}
+	if requestID != "" {
+		payload["request_id"] = requestID
+	}
+	req, err := hermesRequest(ctx, "POST", "/runs/"+runID+"/approval", payload, "")
+	if err != nil {
+		return err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("approval failed (%s): %s", resp.Status, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+func (s *voiceSession) stopActiveRun() {
+	runID, cancel := s.getActiveRun()
+	if runID != "" {
+		go func(id string) {
+			if err := hermesStopRun(id); err != nil {
+				log.Printf("Hermes stop run %s error: %v", id, err)
+			}
+		}(runID)
+	}
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *voiceSession) streamHermesRun(ctx context.Context, runID string, speak bool) {
+	defer s.clearActiveRun(runID)
+
+	req, err := hermesRequest(ctx, "GET", "/runs/"+runID+"/events", nil, "")
+	if err != nil {
+		s.sendJSON(map[string]any{"type": "error", "message": "Hermes stream error: " + err.Error()})
+		s.setState("idle")
+		return
+	}
+	req.Header.Set("Accept", "text/event-stream")
+
+	resp, err := hermesStreamHTTP.Do(req)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.sendJSON(map[string]any{"type": "error", "message": "Hermes stream error: " + err.Error()})
+		}
+		s.setState("idle")
+		return
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("hermes: %s: %s", resp.Status, strings.TrimSpace(string(b)))
+		s.sendJSON(map[string]any{"type": "error", "message": fmt.Sprintf("Hermes events %s: %s", resp.Status, strings.TrimSpace(string(b)))})
+		s.setState("idle")
+		return
 	}
 
-	var result struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+
+	var replyBuilder strings.Builder
+	var finalOutput string
+	var terminalStatus string
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		raw := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if raw == "" {
+			continue
+		}
+		var ev map[string]any
+		if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+			continue
+		}
+		eventName, _ := ev["event"].(string)
+		switch eventName {
+		case "message.delta":
+			if delta, ok := ev["delta"].(string); ok && delta != "" {
+				replyBuilder.WriteString(delta)
+				s.sendJSON(map[string]any{"type": "assistant_delta", "text": delta})
+			}
+		case "tool.started":
+			toolName, _ := ev["tool"].(string)
+			preview, _ := ev["preview"].(string)
+			callID, _ := ev["tool_call_id"].(string)
+			s.sendJSON(map[string]any{
+				"type":         "tool",
+				"status":       "started",
+				"tool":         toolName,
+				"preview":      preview,
+				"tool_call_id": callID,
+			})
+		case "tool.completed":
+			toolName, _ := ev["tool"].(string)
+			callID, _ := ev["tool_call_id"].(string)
+			isErr, _ := ev["error"].(bool)
+			s.sendJSON(map[string]any{
+				"type":         "tool",
+				"status":       "completed",
+				"tool":         toolName,
+				"error":        isErr,
+				"tool_call_id": callID,
+			})
+		case "approval.request":
+			s.sendJSON(map[string]any{
+				"type":        "approval_request",
+				"run_id":      runID,
+				"request_id":  ev["request_id"],
+				"command":     ev["command"],
+				"description": ev["description"],
+				"choices":     ev["choices"],
+			})
+		case "approval.responded":
+			s.sendJSON(map[string]any{
+				"type":       "approval_resolved",
+				"run_id":     runID,
+				"request_id": ev["request_id"],
+				"choice":     ev["choice"],
+			})
+		case "run.completed":
+			terminalStatus = "completed"
+			if out, ok := ev["output"].(string); ok && out != "" {
+				finalOutput = out
+			}
+		case "run.failed":
+			terminalStatus = "failed"
+			errMsg, _ := ev["error"].(string)
+			if errMsg == "" {
+				errMsg = "Hermes run failed"
+			}
+			s.sendJSON(map[string]any{"type": "error", "message": errMsg})
+		case "run.cancelled", "run.interrupted":
+			terminalStatus = "cancelled"
+			s.sendJSON(map[string]any{"type": "system", "text": "Stopped."})
+		}
+		if terminalStatus != "" {
+			break
+		}
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", err
+
+	reply := strings.TrimSpace(replyBuilder.String())
+	if reply == "" {
+		reply = strings.TrimSpace(finalOutput)
 	}
-	if len(result.Choices) > 0 && strings.TrimSpace(result.Choices[0].Message.Content) != "" {
-		return strings.TrimSpace(result.Choices[0].Message.Content), nil
+
+	if terminalStatus == "failed" || terminalStatus == "cancelled" {
+		s.setState("idle")
+		return
 	}
-	return "", fmt.Errorf("hermes returned empty response")
+
+	if reply != "" {
+		s.sendJSON(map[string]any{"type": "transcript", "role": "assistant", "text": reply})
+		if speak {
+			s.speakReply(reply)
+			return
+		}
+	}
+	s.setState("idle")
 }
+
+// ---------- TTS ----------
 
 func sanitizeForTTS(text string) string {
 	r := strings.NewReplacer("**", "", "__", "", "`", "", "#", "")
@@ -336,41 +567,7 @@ func (s *voiceSession) synthesizeTTS(text string) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
-func (s *voiceSession) processTextTurn(transcript string, speak bool) {
-	transcript = strings.TrimSpace(transcript)
-	if transcript == "" {
-		s.setState("idle")
-		return
-	}
-
-	s.sendJSON(map[string]any{"type": "transcript", "role": "user", "text": transcript})
-
-	s.setState("thinking")
-	var reply string
-	var err error
-	if hermesAPIURL != "" {
-		reply, err = hermesResponse(transcript, s.sessionID)
-		if err != nil {
-			log.Printf("Hermes error: %v", err)
-			s.sendJSON(map[string]any{"type": "error", "message": "Hermes error: " + err.Error()})
-			s.setState("idle")
-			return
-		}
-	} else {
-		reply, _ = llmResponse(transcript, s.history)
-	}
-	s.history = append(s.history, historyItem{Role: "user", Content: transcript}, historyItem{Role: "assistant", Content: reply})
-	if len(s.history) > 20 {
-		s.history = s.history[len(s.history)-20:]
-	}
-
-	s.sendJSON(map[string]any{"type": "transcript", "role": "assistant", "text": reply})
-
-	if !speak {
-		s.setState("idle")
-		return
-	}
-
+func (s *voiceSession) speakReply(reply string) {
 	ttsAudio, err := s.synthesizeTTS(reply)
 	if err != nil || len(ttsAudio) == 0 {
 		if err != nil && groqAPIKey != "" {
@@ -383,17 +580,98 @@ func (s *voiceSession) processTextTurn(transcript string, speak bool) {
 
 	s.setState("speaking")
 	s.sendJSON(map[string]any{"type": "audio_start", "format": "wav"})
-	if err := s.ws.WriteMessage(websocket.BinaryMessage, ttsAudio); err != nil {
+	if err := s.sendBinary(ttsAudio); err != nil {
 		log.Printf("WS audio write error: %v", err)
 	}
 	s.sendJSON(map[string]any{"type": "audio_end"})
 	s.setState("idle")
 }
 
-func (s *voiceSession) processTurn(pcm []byte, sampleRate int) {
-	s.signalTurn()
-	defer func() { <-s.turnChan }()
+// ---------- Turn orchestration ----------
 
+func (s *voiceSession) submitUserText(text string, speak bool) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		s.setState("idle")
+		return
+	}
+
+	// Local control shortcuts matching Telegram
+	lower := strings.ToLower(text)
+	if lower == "/stop" {
+		s.stopActiveRun()
+		s.sendJSON(map[string]any{"type": "system", "text": "Stop requested."})
+		s.setState("idle")
+		return
+	}
+
+	// If a Hermes run is already active, steer it live just like Telegram!
+	if activeID, _ := s.getActiveRun(); activeID != "" && hermesAPIURL != "" {
+		s.sendJSON(map[string]any{"type": "transcript", "role": "user", "text": text})
+		if err := hermesSteerRun(activeID, text); err != nil {
+			s.sendJSON(map[string]any{"type": "error", "message": err.Error()})
+		} else {
+			s.sendJSON(map[string]any{"type": "system", "text": "Steered active Hermes run."})
+		}
+		return
+	}
+
+	if lower == "/new" || lower == "/reset" {
+		s.mu.Lock()
+		s.sessionKey = fmt.Sprintf("voice-pwa-%d", time.Now().UnixNano())
+		s.history = nil
+		s.mu.Unlock()
+		s.sendJSON(map[string]any{"type": "system", "text": "Started a new Hermes session."})
+		s.setState("idle")
+		return
+	}
+
+	s.sendJSON(map[string]any{"type": "transcript", "role": "user", "text": text})
+	s.setState("thinking")
+
+	if hermesAPIURL != "" {
+		s.mu.Lock()
+		sKey := s.sessionKey
+		s.mu.Unlock()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		runID, err := hermesCreateRun(ctx, text, sKey)
+		if err != nil {
+			cancel()
+			log.Printf("Hermes create run error: %v", err)
+			s.sendJSON(map[string]any{"type": "error", "message": "Hermes error: " + err.Error()})
+			s.setState("idle")
+			return
+		}
+		s.setActiveRun(runID, cancel)
+		go s.streamHermesRun(ctx, runID, speak)
+		return
+	}
+
+	// Standalone fallback when HERMES_API_URL is unset
+	go func() {
+		s.mu.Lock()
+		histCopy := append([]historyItem(nil), s.history...)
+		s.mu.Unlock()
+
+		reply, _ := llmResponse(text, histCopy)
+		s.mu.Lock()
+		s.history = append(s.history, historyItem{Role: "user", Content: text}, historyItem{Role: "assistant", Content: reply})
+		if len(s.history) > 20 {
+			s.history = s.history[len(s.history)-20:]
+		}
+		s.mu.Unlock()
+
+		s.sendJSON(map[string]any{"type": "transcript", "role": "assistant", "text": reply})
+		if speak {
+			s.speakReply(reply)
+		} else {
+			s.setState("idle")
+		}
+	}()
+}
+
+func (s *voiceSession) processVoiceTurn(pcm []byte, sampleRate int) {
 	s.setState("transcribing")
 	wav := pcm16ToWAV(pcm, sampleRate)
 	transcript, err := transcribeGroq(wav)
@@ -411,8 +689,7 @@ func (s *voiceSession) processTurn(pcm []byte, sampleRate int) {
 			return
 		}
 	}
-
-	s.processTextTurn(transcript, true)
+	s.submitUserText(transcript, true)
 }
 
 func wsHandler(w http.ResponseWriter, r *http.Request) {
@@ -424,6 +701,7 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 	defer ws.Close()
 
 	session := newVoiceSession(ws)
+	defer session.stopActiveRun()
 	session.sendJSON(map[string]any{"type": "state", "state": "idle"})
 
 	for {
@@ -460,44 +738,63 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		case "commit":
+			session.mu.Lock()
 			pcm := session.audioBuf
+			sr := session.sampleRate
 			session.audioBuf = nil
 			session.capturing = false
-			minBytes := int(float64(session.sampleRate) * 2 * minAudioSeconds)
+			session.mu.Unlock()
+			minBytes := int(float64(sr) * 2 * minAudioSeconds)
 			if len(pcm) < minBytes {
 				session.setState("idle")
 				continue
 			}
-			session.processTurn(pcm, session.sampleRate)
+			go session.processVoiceTurn(pcm, sr)
 		case "text":
 			text, _ := data["text"].(string)
-			text = strings.TrimSpace(text)
-			if text == "" {
-				continue
-			}
-			speak := true
+			speak := false
 			if v, ok := data["speak"].(bool); ok {
 				speak = v
 			}
+			session.mu.Lock()
 			session.capturing = false
 			session.audioBuf = nil
-			session.signalTurn()
-			session.processTextTurn(text, speak)
-			<-session.turnChan
+			session.mu.Unlock()
+			session.submitUserText(text, speak)
+		case "approval":
+			runID, _ := data["run_id"].(string)
+			choice, _ := data["choice"].(string)
+			reqID, _ := data["request_id"].(string)
+			if runID == "" {
+				runID, _ = session.getActiveRun()
+			}
+			if runID != "" && choice != "" {
+				go func(id, ch, rid string) {
+					if err := hermesApproveRun(id, ch, rid); err != nil {
+						session.sendJSON(map[string]any{"type": "error", "message": err.Error()})
+					}
+				}(runID, choice, reqID)
+			}
 		case "interrupt":
+			session.mu.Lock()
 			session.capturing = false
 			session.audioBuf = nil
-			session.cancelTurn()
-			if session.state == "speaking" {
+			wasSpeaking := session.state == "speaking"
+			session.mu.Unlock()
+			session.stopActiveRun()
+			if wasSpeaking {
 				session.sendJSON(map[string]any{"type": "audio_end"})
 			}
 			session.setState("idle")
 		case "reset":
+			session.stopActiveRun()
+			session.mu.Lock()
 			session.capturing = false
 			session.audioBuf = nil
-			session.cancelTurn()
 			session.history = nil
-			session.sessionID = newSessionID()
+			session.sessionKey = fmt.Sprintf("voice-pwa-%d", time.Now().UnixNano())
+			session.state = "idle"
+			session.mu.Unlock()
 			session.sendJSON(map[string]any{"type": "state", "state": "idle"})
 		}
 	}
@@ -526,8 +823,12 @@ func main() {
 	if hermesModel == "" {
 		hermesModel = "hermes-agent"
 	}
+	hermesSessionKey = os.Getenv("HERMES_SESSION_KEY")
+	if hermesSessionKey == "" {
+		hermesSessionKey = "voice-pwa-main"
+	}
 	httpClient = &http.Client{Timeout: 60 * time.Second}
-	hermesClient = &http.Client{Timeout: 180 * time.Second}
+	hermesStreamHTTP = &http.Client{Timeout: 0} // SSE streams can run as long as the agent works
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -552,6 +853,6 @@ func main() {
 		http.ServeFile(w, r, filepath.Join(publicDir, "index.html"))
 	})
 
-	log.Printf("Voice PWA backend listening on :%s", port)
+	log.Printf("Voice PWA backend listening on :%s (hermes=%v)", port, hermesAPIURL != "")
 	log.Fatal(http.ListenAndServe(":"+port, mux))
 }

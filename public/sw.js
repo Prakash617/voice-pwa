@@ -1,4 +1,4 @@
-const CACHE_NAME = 'hermes-voice-v2';
+const CACHE_NAME = 'hermes-voice-v3';
 const APP_SHELL = [
   '/',
   '/manifest.json',

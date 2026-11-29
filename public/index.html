@@ -105,6 +105,61 @@
       color: #fecaca;
       font-size: 13px;
     }
+    .msg.system {
+      align-self: center;
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      color: var(--muted);
+      font-size: 12px;
+      padding: 6px 12px;
+    }
+    .msg.tool {
+      align-self: flex-start;
+      background: rgba(18, 24, 38, 0.85);
+      border: 1px dashed var(--border);
+      color: var(--muted);
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 6px 10px;
+      border-radius: 10px;
+    }
+    .msg.tool.done { border-style: solid; border-color: rgba(34, 197, 94, 0.35); color: #86efac; }
+    .msg.tool.failed { border-style: solid; border-color: rgba(239, 68, 68, 0.4); color: #fca5a5; }
+    .msg.approval {
+      align-self: stretch;
+      max-width: 100%;
+      background: rgba(245, 158, 11, 0.1);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      border-radius: 12px;
+      padding: 12px;
+      font-size: 13px;
+    }
+    .approval-cmd {
+      margin: 6px 0 10px;
+      padding: 8px 10px;
+      background: #0b0f17;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      overflow-x: auto;
+    }
+    .approval-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+    .approval-actions button.deny { border-color: var(--err); color: #fca5a5; }
+    .approval-actions button.allow { border-color: var(--listen); color: #86efac; }
+    .cmd-bar {
+      display: flex;
+      gap: 6px;
+      width: 100%;
+      overflow-x: auto;
+      padding-bottom: 2px;
+    }
+    .cmd-chip {
+      font-size: 12px;
+      padding: 4px 10px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
     footer {
       border-top: 1px solid var(--border);
       padding: 16px;
@@ -191,6 +246,7 @@
       <span id="status" style="font-size:12px;color:var(--muted);font-weight:400">Connecting</span>
     </div>
     <div class="actions">
+      <button id="ttsToggle" type="button" aria-pressed="false" title="Speak replies to typed messages">Speak Text: Off</button>
       <button id="installBtn" type="button" hidden>Install</button>
       <button id="resetBtn" type="button">Reset</button>
     </div>
@@ -199,8 +255,14 @@
   <main id="log" aria-live="polite"></main>
 
   <footer>
+    <div class="cmd-bar" aria-label="Hermes commands">
+      <button class="cmd-chip" type="button" data-cmd="/status">/status</button>
+      <button class="cmd-chip" type="button" data-cmd="/new">/new</button>
+      <button class="cmd-chip" type="button" data-cmd="/stop">/stop</button>
+      <button class="cmd-chip" type="button" data-cmd="/help">/help</button>
+    </div>
     <form id="textForm" class="text-bar" autocomplete="off">
-      <input id="textInput" type="text" placeholder="Type a message to Hermes…" aria-label="Message Hermes">
+      <input id="textInput" type="text" placeholder="Message or /command Hermes…" aria-label="Message Hermes">
       <button id="sendBtn" type="submit">Send</button>
     </form>
     <div id="stateLabel">Tap or hold to talk</div>
