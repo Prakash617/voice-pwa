@@ -32,9 +32,13 @@ const (
 )
 
 var (
-	groqAPIKey string
-	httpClient *http.Client
-	upgrader   = websocket.Upgrader{
+	groqAPIKey   string
+	hermesAPIURL string
+	hermesAPIKey string
+	hermesModel  string
+	httpClient   *http.Client
+	hermesClient *http.Client
+	upgrader     = websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool { return true },
 	}
 )
@@ -46,6 +50,7 @@ type historyItem struct {
 
 type voiceSession struct {
 	ws         *websocket.Conn
+	sessionID  string
 	state      string
 	capturing  bool
 	sampleRate int
@@ -54,9 +59,14 @@ type voiceSession struct {
 	turnChan   chan struct{}
 }
 
+func newSessionID() string {
+	return fmt.Sprintf("voice-pwa-%d", time.Now().UnixNano())
+}
+
 func newVoiceSession(ws *websocket.Conn) *voiceSession {
 	return &voiceSession{
 		ws:         ws,
+		sessionID:  newSessionID(),
 		state:      "idle",
 		sampleRate: defaultSampleRate,
 		turnChan:   make(chan struct{}, 1),
@@ -232,14 +242,83 @@ func llmResponse(userText string, history []historyItem) (string, error) {
 	return "Echo: " + userText, nil
 }
 
+func hermesResponse(userText string, sessionID string) (string, error) {
+	payload, _ := json.Marshal(map[string]any{
+		"model": hermesModel,
+		"messages": []map[string]string{
+			{
+				"role":    "system",
+				"content": "You are responding over a live voice call. Keep replies concise, natural, and spoken-friendly without markdown formatting, code blocks, or bullet lists unless asked.",
+			},
+			{
+				"role":    "user",
+				"content": userText,
+			},
+		},
+	})
+
+	req, err := http.NewRequestWithContext(context.Background(), "POST", hermesAPIURL+"/chat/completions", bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	if hermesAPIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+hermesAPIKey)
+	}
+	if sessionID != "" {
+		req.Header.Set("X-Hermes-Session-Id", sessionID)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := hermesClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		return "", fmt.Errorf("hermes: %s: %s", resp.Status, strings.TrimSpace(string(b)))
+	}
+
+	var result struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return "", err
+	}
+	if len(result.Choices) > 0 && strings.TrimSpace(result.Choices[0].Message.Content) != "" {
+		return strings.TrimSpace(result.Choices[0].Message.Content), nil
+	}
+	return "", fmt.Errorf("hermes returned empty response")
+}
+
+func sanitizeForTTS(text string) string {
+	r := strings.NewReplacer("**", "", "__", "", "`", "", "#", "")
+	cleaned := strings.TrimSpace(r.Replace(text))
+	const maxRunes = 900
+	runes := []rune(cleaned)
+	if len(runes) > maxRunes {
+		cleaned = string(runes[:maxRunes])
+	}
+	return cleaned
+}
+
 func (s *voiceSession) synthesizeTTS(text string) ([]byte, error) {
 	if groqAPIKey == "" {
 		return nil, fmt.Errorf("GROQ_API_KEY not set")
 	}
+	spoken := sanitizeForTTS(text)
+	if spoken == "" {
+		return nil, fmt.Errorf("empty tts text")
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"model":           ttsModel,
 		"voice":           ttsVoice,
-		"input":           text,
+		"input":           spoken,
 		"response_format": "wav",
 	})
 	req, _ := http.NewRequestWithContext(context.Background(), "POST", baseURL+"/audio/speech", bytes.NewReader(payload))
@@ -282,7 +361,18 @@ func (s *voiceSession) processTurn(pcm []byte, sampleRate int) {
 	s.sendJSON(map[string]any{"type": "transcript", "role": "user", "text": transcript})
 
 	s.setState("thinking")
-	reply, _ := llmResponse(transcript, s.history)
+	var reply string
+	if hermesAPIURL != "" {
+		reply, err = hermesResponse(transcript, s.sessionID)
+		if err != nil {
+			log.Printf("Hermes error: %v", err)
+			s.sendJSON(map[string]any{"type": "error", "message": "Hermes error: " + err.Error()})
+			s.setState("idle")
+			return
+		}
+	} else {
+		reply, _ = llmResponse(transcript, s.history)
+	}
 	s.history = append(s.history, historyItem{Role: "user", Content: transcript}, historyItem{Role: "assistant", Content: reply})
 	if len(s.history) > 20 {
 		s.history = s.history[len(s.history)-20:]
@@ -295,7 +385,7 @@ func (s *voiceSession) processTurn(pcm []byte, sampleRate int) {
 		if err != nil && groqAPIKey != "" {
 			log.Printf("TTS error (falling back to browser speech): %v", err)
 		}
-		s.sendJSON(map[string]any{"type": "tts_fallback", "text": reply})
+		s.sendJSON(map[string]any{"type": "tts_fallback", "text": sanitizeForTTS(reply)})
 		s.setState("idle")
 		return
 	}
@@ -376,23 +466,37 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 			session.audioBuf = nil
 			session.cancelTurn()
 			session.history = nil
+			session.sessionID = newSessionID()
 			session.sendJSON(map[string]any{"type": "state", "state": "idle"})
 		}
 	}
 }
 
 func healthHandler(w http.ResponseWriter, r *http.Request) {
+	backend := "groq"
+	if hermesAPIURL != "" {
+		backend = "hermes"
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
-		"status":          "ok",
-		"groq_configured": groqAPIKey != "",
-		"stt_model":       sttModel,
+		"status":            "ok",
+		"backend":           backend,
+		"hermes_configured": hermesAPIURL != "",
+		"groq_configured":   groqAPIKey != "",
+		"stt_model":         sttModel,
 	})
 }
 
 func main() {
 	groqAPIKey = os.Getenv("GROQ_API_KEY")
+	hermesAPIURL = strings.TrimRight(os.Getenv("HERMES_API_URL"), "/")
+	hermesAPIKey = os.Getenv("HERMES_API_KEY")
+	hermesModel = os.Getenv("HERMES_MODEL")
+	if hermesModel == "" {
+		hermesModel = "hermes-agent"
+	}
 	httpClient = &http.Client{Timeout: 60 * time.Second}
+	hermesClient = &http.Client{Timeout: 180 * time.Second}
 
 	port := os.Getenv("PORT")
 	if port == "" {
