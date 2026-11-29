@@ -8,3 +8,8 @@ node_modules/
 .venv/
 venv/
 __pypackages__/
+
+# Go
+voice-pwa-backend
+*.exe
+vendor/

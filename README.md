@@ -1,7 +1,7 @@
 # Voice PWA — Open Source
 
 Small, fast, framework-free voice communication Progressive Web App with a
-Python/FastAPI backend. Vanilla JS frontend, Web Audio API mic recording,
+Go backend. Vanilla JS frontend, Web Audio API mic recording,
 WebSocket real-time voice, PWA installable (manifest + service worker).
 
 ## Stack
@@ -11,7 +11,7 @@ WebSocket real-time voice, PWA installable (manifest + service worker).
 | Frontend | Vanilla JS, HTML5, CSS3 |
 | Voice | Web Audio API + WebSocket |
 | PWA | `manifest.json` + Service Worker |
-| Backend | FastAPI + uvicorn |
+| Backend | Go 1.24 + `gorilla/websocket` |
 | STT | Groq Whisper (`whisper-large-v3-turbo`) |
 | LLM | Groq (`llama-3.1-8b-instant`) |
 | TTS | Groq TTS (`canopylabs/orpheus-v1-english`) |
@@ -21,25 +21,30 @@ WebSocket real-time voice, PWA installable (manifest + service worker).
 ```bash
 # 1. Clone
 git clone https://github.com/Prakash617/voice-pwa.git
-cd voice-pwa
+cd voice-pwa/backend
 
-# 2. Install Python deps
-cd backend
-pip install -r requirements.txt
+# 2. Build
+go build -o voice-pwa-backend .
 
 # 3. Set your Groq API key
 export GROQ_API_KEY=your_groq_key_here
 
 # 4. Run
-python main.py
+./voice-pwa-backend
 
 # 5. Open http://localhost:8000
+```
+
+Or run directly:
+```bash
+cd backend
+GROQ_API_KEY=*** go run main.go
 ```
 
 ## How it works
 
 1. Press **Record** — Web Audio API captures mic PCM at 16 kHz
-2. Audio streams over WebSocket to the FastAPI backend
+2. Audio streams over WebSocket to the Go backend
 3. On **Stop**, PCM → WAV → Groq Whisper STT (`whisper-large-v3-turbo`)
 4. Transcript → Groq LLM → TTS audio streams back
 5. TTS plays automatically in the browser
