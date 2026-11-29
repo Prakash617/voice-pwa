@@ -12,7 +12,9 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -38,6 +40,9 @@ var (
 	upgrader   = websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool { return true },
 	}
+
+	downloadDir    string
+	downloadRegex  = regexp.MustCompile(`https?://[^\s"<>]+`)
 )
 
 type historyItem struct {
@@ -389,9 +394,173 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// ---------- Video download system ----------
+
+type downloadInfoRequest struct {
+	URL string `json:"url"`
+}
+
+type downloadInfoResponse struct {
+	Title   string `json:"title"`
+	URL     string `json:"url"`
+	Uploader string `json:"uploader"`
+	Duration int   `json:"duration"`
+	Format  string `json:"format"`
+}
+
+type downloadRequest struct {
+	URL string `json:"url"`
+}
+
+type downloadResponse struct {
+	OK      bool   `json:"ok"`
+	URL     string `json:"url"`
+	Title   string `json:"title"`
+	File    string `json:"file"`
+	Size    int64  `json:"size"`
+	Error   string `json:"error,omitempty"`
+}
+
+func extractVideoInfo(downloadURL string) (*downloadInfoResponse, error) {
+	out, err := exec.Command("yt-dlp", "-j", "--no-playlist", downloadURL).Output()
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			return nil, fmt.Errorf("yt-dlp info failed: %s", string(ee.Stderr))
+		}
+		return nil, fmt.Errorf("yt-dlp info failed: %v", err)
+	}
+	var info struct {
+		Title     string `json:"title"`
+		WebpageURL string `json:"webpage_url"`
+		Uploader  string `json:"uploader"`
+		Duration  int    `json:"duration"`
+		Format    string `json:"format"`
+	}
+	if err := json.Unmarshal(out, &info); err != nil {
+		return nil, fmt.Errorf("parse yt-dlp info: %v", err)
+	}
+	return &downloadInfoResponse{
+		Title:    info.Title,
+		URL:      info.WebpageURL,
+		Uploader: info.Uploader,
+		Duration: info.Duration,
+		Format:   info.Format,
+	}, nil
+}
+
+func downloadVideo(downloadURL string) (*downloadResponse, error) {
+	if downloadDir == "" {
+		downloadDir = filepath.Join(os.TempDir(), "voice-pwa-downloads")
+	}
+	if err := os.MkdirAll(downloadDir, 0755); err != nil {
+		return nil, fmt.Errorf("create download dir: %v", err)
+	}
+
+	outTmpl := filepath.Join(downloadDir, "%(title)s.%(ext)s")
+	out, err := exec.Command("yt-dlp", "-f", "bestvideo+bestaudio/best", "--merge-output-format", "mp4",
+		"-o", outTmpl, "--no-playlist", downloadURL).Output()
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			return nil, fmt.Errorf("yt-dlp download failed: %s", string(ee.Stderr))
+		}
+		return nil, fmt.Errorf("yt-dlp download failed: %v", err)
+	}
+	_ = out
+
+	// Find the downloaded file (yt-dlp may sanitize the title)
+	// Use --print filename to get exact path
+	nameOut, err := exec.Command("yt-dlp", "--get-filename", "-o", outTmpl, "--no-playlist", downloadURL).Output()
+	if err != nil {
+		return nil, fmt.Errorf("get filename: %v", err)
+	}
+	filename := strings.TrimSpace(string(nameOut))
+	if !filepath.IsAbs(filename) {
+		filename = filepath.Join(downloadDir, filename)
+	}
+
+	fi, err := os.Stat(filename)
+	if err != nil {
+		return nil, fmt.Errorf("stat downloaded file: %v", err)
+	}
+
+	return &downloadResponse{
+		OK:   true,
+		File: filename,
+		Size: fi.Size(),
+	}, nil
+}
+
+func infoHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	var req downloadInfoRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+	if req.URL == "" {
+		http.Error(w, "url required", http.StatusBadRequest)
+		return
+	}
+
+	info, err := extractVideoInfo(req.URL)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(info)
+}
+
+func downloadHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	var req downloadRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+	if req.URL == "" {
+		http.Error(w, "url required", http.StatusBadRequest)
+		return
+	}
+
+	resp, err := downloadVideo(req.URL)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(downloadResponse{OK: false, Error: err.Error()})
+		return
+	}
+
+	// Serve the file as attachment
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(resp.File)))
+	w.Header().Set("Content-Type", "video/mp4")
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", resp.Size))
+	http.ServeFile(w, r, resp.File)
+}
+
+func servedFileHandler(w http.ResponseWriter, r *http.Request) {
+	// Serve downloaded files by basename
+	name := r.URL.Path[len("/downloads/"):]
+	if name == "" {
+		http.NotFound(w, r)
+		return
+	}
+	http.ServeFile(w, r, filepath.Join(downloadDir, name))
+}
+
 func main() {
 	groqAPIKey = os.Getenv("GROQ_API_KEY")
 	httpClient = &http.Client{Timeout: 60 * time.Second}
+
+	downloadDir = filepath.Join(os.TempDir(), "voice-pwa-downloads")
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -405,6 +574,9 @@ func main() {
 
 	mux.HandleFunc("/health", healthHandler)
 	mux.HandleFunc("/ws", wsHandler)
+	mux.HandleFunc("/download/info", infoHandler)
+	mux.HandleFunc("/download", downloadHandler)
+	mux.Handle("/downloads/", http.StripPrefix("/downloads/", http.FileServer(http.Dir(downloadDir))))
 
 	mux.Handle("/src/", http.StripPrefix("/src", http.FileServer(http.Dir(srcDir))))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
