@@ -57,6 +57,7 @@ registerProcessor('pcm-capture', PcmCaptureProcessor);
 const el = {
   dot: document.getElementById('dot'),
   status: document.getElementById('status'),
+  bgIndicator: document.getElementById('bgIndicator'),
   installBtn: document.getElementById('installBtn'),
   resetBtn: document.getElementById('resetBtn'),
   log: document.getElementById('log'),
@@ -102,6 +103,7 @@ let playbackGen = 0;
 let decodeChain = Promise.resolve();
 let nextPlayTime = 0;
 let isPlaying = false;
+let isBackground = false;
 let audioStreamDone = true;
 const activeSources = new Set();
 let vizLevel = 0;
@@ -115,6 +117,17 @@ const approvalEls = new Map();
 function setConnection(state, text) {
   el.dot.className = `dot ${state}`;
   el.status.textContent = text;
+}
+
+function updateBackgroundIndicator(forceHide = false) {
+  const show = !forceHide && isBackground &&
+    (serverState !== 'idle' || isPlaying || manualCapturing || vadSpeaking);
+  el.bgIndicator.classList.toggle('hidden', !show);
+  if (show) {
+    if (navigator.setAppBadge) navigator.setAppBadge(1).catch(() => {});
+  } else if (navigator.clearAppBadge) {
+    navigator.clearAppBadge().catch(() => {});
+  }
 }
 
 function setUiState(next) {
@@ -327,6 +340,7 @@ function enqueueAudio(arrayBuffer) {
     activeSources.add(src);
     isPlaying = true;
     setUiState('speaking');
+    updateBackgroundIndicator();
     startPlaybackVisualizer();
 
     src.onended = () => {
@@ -335,6 +349,7 @@ function enqueueAudio(arrayBuffer) {
         isPlaying = false;
         nextPlayTime = 0;
         if (serverState === 'idle') setUiState('idle');
+        updateBackgroundIndicator();
       }
     };
     src.start(startAt);
@@ -413,6 +428,7 @@ function handleServerMessage(msg) {
       serverState = msg.state;
       if (msg.state === 'idle' && isPlaying) return;
       if (!manualCapturing && !vadSpeaking) setUiState(msg.state);
+      updateBackgroundIndicator();
       break;
     case 'transcript':
       if (msg.role === 'user') {
@@ -443,6 +459,7 @@ function handleServerMessage(msg) {
           isPlaying = false;
           nextPlayTime = 0;
           if (serverState === 'idle') setUiState('idle');
+          updateBackgroundIndicator();
         }
       });
       break;
@@ -558,6 +575,7 @@ function connectWs() {
     if (ws === socket) ws = null;
     manualCapturing = false;
     vadSpeaking = false;
+    updateBackgroundIndicator(true);
     setConnection('offline', navigator.onLine ? 'Reconnecting' : 'Offline');
     if (navigator.onLine) {
       reconnectTimer = setTimeout(connectWs, backoffMs);
@@ -688,10 +706,13 @@ window.addEventListener('online', () => {
 window.addEventListener('offline', () => {
   setConnection('offline', 'Offline');
   setUiState('idle');
+  updateBackgroundIndicator(true);
 });
 
 document.addEventListener('visibilitychange', () => {
+  isBackground = document.hidden;
   if (document.hidden && !handsFree && !manualCapturing) releaseMic();
+  updateBackgroundIndicator();
 });
 
 window.addEventListener('beforeinstallprompt', (e) => {

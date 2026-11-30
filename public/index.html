@@ -236,6 +236,30 @@
     #sendBtn:hover:not(:disabled) {
       background: rgba(56, 189, 248, 0.12);
     }
+    .bg-indicator {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 10px;
+      border-radius: 999px;
+      border: 1px solid #38bdf8;
+      color: #38bdf8;
+      background: rgba(56, 189, 248, 0.12);
+      font-size: 12px;
+      font-weight: 500;
+      animation: bgPulse 2s ease-in-out infinite;
+    }
+    .bg-indicator::before {
+      content: "";
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #38bdf8;
+      animation: bgDot 1s ease-in-out infinite;
+    }
+    .bg-indicator.hidden { display: none; }
+    @keyframes bgPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.7; } }
+    @keyframes bgDot { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(0.5); opacity: 0.5; } }
   </style>
 </head>
 <body>
@@ -244,6 +268,7 @@
       <span id="dot" class="dot" aria-hidden="true"></span>
       <span>Hermes Voice</span>
       <span id="status" style="font-size:12px;color:var(--muted);font-weight:400">Connecting</span>
+      <span id="bgIndicator" class="bg-indicator hidden" aria-label="Hermes working in background">Hermes working in background</span>
     </div>
     <div class="actions">
       <button id="ttsToggle" type="button" aria-pressed="false" title="Speak replies to typed messages">Speak Text: Off</button>
