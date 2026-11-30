@@ -69,7 +69,12 @@ const el = {
   textInput: document.getElementById('textInput'),
   sendBtn: document.getElementById('sendBtn'),
   ttsToggle: document.getElementById('ttsToggle'),
+  updateBanner: document.getElementById('updateBanner'),
+  updateBtn: document.getElementById('updateBtn'),
+  updateDismiss: document.getElementById('updateDismiss'),
 };
+
+let updateReady = false;
 
 let ws = null;
 let reconnectTimer = null;
@@ -735,7 +740,31 @@ window.addEventListener('appinstalled', () => {
 });
 
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js').catch(() => {});
+  navigator.serviceWorker.register('/sw.js').then((registration) => {
+    registration.addEventListener('updatefound', () => {
+      const sw = registration.installing;
+      if (!sw) return;
+      sw.addEventListener('statechange', () => {
+        if (sw.state === 'installed' && navigator.serviceWorker.controller) {
+          updateReady = true;
+          el.updateBanner.classList.remove('hidden');
+        }
+      });
+    });
+  }).catch(() => {});
+
+  el.updateBtn.onclick = async () => {
+    const reg = await navigator.serviceWorker.getRegistration('/');
+    if (reg?.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+    updateReady = false;
+    el.updateBanner.classList.add('hidden');
+    window.location.reload();
+  };
+  el.updateDismiss.onclick = () => el.updateBanner.classList.add('hidden');
+
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    window.location.reload();
+  });
 }
 
 connectWs();
