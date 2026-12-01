@@ -1,0 +1,6 @@
+.git
+.env
+backend/voice-pwa-backend
+frontend/node_modules
+frontend/.next
+frontend/out
