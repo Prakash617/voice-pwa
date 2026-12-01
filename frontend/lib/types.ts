@@ -35,6 +35,15 @@ export interface ChatMessage {
   decision?: string;
 }
 
+export interface Project {
+  id: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+  lastMessagePreview?: string;
+  lastMessageAt?: string;
+}
+
 export type TtsVoice = "troy" | "sarah" | "echo";
 
 export interface VoiceSettings {

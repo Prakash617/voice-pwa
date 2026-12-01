@@ -24,7 +24,7 @@ RUN apk add --no-cache ca-certificates tzdata \
 WORKDIR /app/backend
 COPY --from=go-builder /app/backend/server /app/backend/server
 COPY --from=frontend-builder /frontend/out /app/public
-RUN mkdir -p /app/src && chown -R appuser:appgroup /app
+RUN mkdir -p /app/src /app/data && chown -R appuser:appgroup /app
 
 USER appuser
 ENV PORT=8000

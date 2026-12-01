@@ -13,3 +13,6 @@ __pypackages__/
 voice-pwa-backend
 *.exe
 vendor/
+users.json
+backend/users.json
+

@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { HeaderBar } from "@/components/voice/header-bar";
 import { MessageList } from "@/components/voice/message-list";
+import { ProjectSidebar } from "@/components/voice/project-sidebar";
 import { SettingsDialog } from "@/components/voice/settings-dialog";
 import { UpdateBanner } from "@/components/voice/update-banner";
 import { VoiceDock } from "@/components/voice/voice-dock";
@@ -10,8 +11,12 @@ import { useVoiceSession } from "@/hooks/use-voice-session";
 
 export function VoiceApp() {
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
   const {
+    projects,
+    activeProjectId,
+    activeProject,
     messages,
     settings,
     connState,
@@ -24,6 +29,10 @@ export function VoiceApp() {
     showBgIndicator,
     updateAvailable,
     canInstall,
+    createProject,
+    selectProject,
+    renameProject,
+    deleteProject,
     sendTextMessage,
     approveCommand,
     toggleHandsFree,
@@ -39,42 +48,58 @@ export function VoiceApp() {
   } = useVoiceSession();
 
   return (
-    <div className="safe-area-shell mx-auto flex h-dvh w-full max-w-[720px] flex-col bg-[#0b0f17] text-slate-200">
-      <UpdateBanner
-        visible={updateAvailable}
-        onUpdate={() => void applySwUpdate()}
-        onDismiss={dismissUpdate}
-      />
-
-      <HeaderBar
-        connState={connState}
-        connLabel={connLabel}
-        showBgIndicator={showBgIndicator}
-        speakTextReplies={settings.speakTextReplies}
-        canInstall={canInstall}
-        onToggleSpeakText={() =>
-          updateSettings({ speakTextReplies: !settings.speakTextReplies })
-        }
+    <div className="safe-area-shell flex h-dvh w-full overflow-hidden bg-[#0b0f17] text-slate-200">
+      <ProjectSidebar
+        projects={projects}
+        activeProjectId={activeProjectId}
+        mobileOpen={mobileSidebarOpen}
+        onCloseMobile={() => setMobileSidebarOpen(false)}
+        onSelectProject={(id) => void selectProject(id)}
+        onCreateProject={() => void createProject()}
+        onRenameProject={(id, name) => void renameProject(id, name)}
+        onDeleteProject={(id) => void deleteProject(id)}
         onOpenSettings={() => setSettingsOpen(true)}
-        onInstall={() => void installPwa()}
-        onReset={resetSession}
       />
 
-      <MessageList messages={messages} onApprove={approveCommand} />
+      <div className="flex min-w-0 flex-1 flex-col">
+        <UpdateBanner
+          visible={updateAvailable}
+          onUpdate={() => void applySwUpdate()}
+          onDismiss={dismissUpdate}
+        />
 
-      <VoiceDock
-        uiState={uiState}
-        stateText={stateText}
-        handsFree={handsFree}
-        canStop={canStop}
-        audioLevel={audioLevel}
-        onSendText={sendTextMessage}
-        onToggleHandsFree={toggleHandsFree}
-        onStop={interruptAll}
-        onPttPointerDown={handlePttPointerDown}
-        onPttPointerUp={handlePttPointerUp}
-        onPttPointerCancel={handlePttPointerCancel}
-      />
+        <HeaderBar
+          projectName={activeProject?.name || "Hermes Voice"}
+          connState={connState}
+          connLabel={connLabel}
+          showBgIndicator={showBgIndicator}
+          speakTextReplies={settings.speakTextReplies}
+          canInstall={canInstall}
+          onOpenSidebar={() => setMobileSidebarOpen(true)}
+          onToggleSpeakText={() =>
+            updateSettings({ speakTextReplies: !settings.speakTextReplies })
+          }
+          onOpenSettings={() => setSettingsOpen(true)}
+          onInstall={() => void installPwa()}
+          onReset={resetSession}
+        />
+
+        <MessageList messages={messages} onApprove={approveCommand} />
+
+        <VoiceDock
+          uiState={uiState}
+          stateText={stateText}
+          handsFree={handsFree}
+          canStop={canStop}
+          audioLevel={audioLevel}
+          onSendText={sendTextMessage}
+          onToggleHandsFree={toggleHandsFree}
+          onStop={interruptAll}
+          onPttPointerDown={handlePttPointerDown}
+          onPttPointerUp={handlePttPointerUp}
+          onPttPointerCancel={handlePttPointerCancel}
+        />
+      </div>
 
       <SettingsDialog
         open={settingsOpen}

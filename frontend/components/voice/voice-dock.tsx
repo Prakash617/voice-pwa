@@ -46,6 +46,7 @@ export function VoiceDock({
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const val = text;
+    if (!val.trim()) return;
     setText("");
     await onSendText(val);
   };
@@ -54,124 +55,151 @@ export function VoiceDock({
   const isBusy = uiState === "transcribing" || uiState === "thinking";
   const isSpeaking = uiState === "speaking";
 
-  const scale = 1 + audioLevel * 0.14;
-  const glowSpread = 14 + audioLevel * 34;
-  const glowAlpha = 0.25 + audioLevel * 0.55;
+  const scale = 1 + audioLevel * 0.1;
+  const glowSpread = 8 + audioLevel * 22;
+  const glowAlpha = 0.2 + audioLevel * 0.55;
   const glowColor = isListening
     ? `rgba(34, 197, 94, ${glowAlpha.toFixed(3)})`
     : `rgba(56, 189, 248, ${glowAlpha.toFixed(3)})`;
 
   return (
-    <footer className="flex flex-col items-center gap-3 border-t border-border px-4 py-3.5">
-      <div
-        aria-label="Hermes commands"
-        className="flex w-full items-center gap-1.5 overflow-x-auto pb-0.5"
-      >
-        {QUICK_COMMANDS.map((cmd) => (
-          <Button
-            key={cmd}
-            type="button"
-            size="xs"
-            variant="outline"
-            onClick={() => void onSendText(cmd)}
-            className="shrink-0 rounded-full border-border bg-[#121826] font-mono text-xs text-slate-400 hover:border-sky-400 hover:text-slate-200"
-          >
-            {cmd}
-          </Button>
-        ))}
-      </div>
-
-      <form
-        onSubmit={handleSubmit}
-        autoComplete="off"
-        className="flex w-full items-center gap-2"
-      >
-        <Input
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          placeholder="Message or /command Hermes…"
-          aria-label="Message Hermes"
-          className="h-10 flex-1 rounded-full border-border bg-[#121826] px-4 text-sm text-slate-100 placeholder:text-slate-400 focus-visible:border-sky-400 focus-visible:ring-sky-400/25"
-        />
-        <Button
-          type="submit"
-          variant="outline"
-          className="h-10 rounded-full border-sky-400/70 px-4 font-medium text-sky-400 hover:bg-sky-400/15 hover:text-sky-300"
+    <footer className="border-t border-border bg-[#0b0f17] px-4 py-3">
+      <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
+        <div
+          aria-label="Hermes commands"
+          className="flex w-full items-center gap-1.5 overflow-x-auto pb-0.5"
         >
-          <Send className="size-3.5" />
-          <span>Send</span>
-        </Button>
-      </form>
-
-      <div className="min-h-[1.4em] text-center text-xs text-slate-400">
-        {stateText}
-      </div>
-
-      <div className="flex w-full items-center justify-center gap-5">
-        <Tooltip>
-          <TooltipTrigger asChild>
+          {QUICK_COMMANDS.map((cmd) => (
             <Button
+              key={cmd}
               type="button"
+              size="xs"
               variant="outline"
-              aria-pressed={handsFree}
-              onClick={() => void onToggleHandsFree()}
-              className={cn(
-                "rounded-full px-3.5 text-xs",
-                handsFree
-                  ? "border-emerald-500/70 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 hover:text-emerald-200"
-                  : "bg-[#121826] text-slate-300"
-              )}
+              onClick={() => void onSendText(cmd)}
+              className="shrink-0 rounded-full border-border bg-[#121826] font-mono text-xs text-slate-400 hover:border-sky-400 hover:text-slate-200"
             >
-              {handsFree ? (
-                <Mic className="size-3.5" />
-              ) : (
-                <MicOff className="size-3.5" />
-              )}
-              <span>{handsFree ? "Hands-Free: On" : "Hands-Free"}</span>
+              {cmd}
             </Button>
-          </TooltipTrigger>
-          <TooltipContent>
-            Continuous voice activity detection with barge-in
-          </TooltipContent>
-        </Tooltip>
+          ))}
+        </div>
 
-        <button
-          type="button"
-          data-state={uiState}
-          aria-label="Voice control"
-          onPointerDown={onPttPointerDown}
-          onPointerUp={onPttPointerUp}
-          onPointerCancel={onPttPointerCancel}
-          style={{
-            transform: `scale(${scale.toFixed(3)})`,
-            boxShadow: `0 0 ${glowSpread.toFixed(1)}px ${glowColor}`,
-          }}
-          className={cn(
-            "grid size-20 touch-none select-none place-items-center rounded-full border-2 bg-[radial-gradient(circle_at_35%_30%,#1e3a5f,#0f172a)] text-slate-100 transition-[border-color,box-shadow,transform] duration-75 outline-none focus-visible:ring-3 focus-visible:ring-sky-400/50",
-            !isListening && !isBusy && !isSpeaking && "border-sky-400",
-            isListening && "border-emerald-500 text-emerald-300",
-            isBusy && "border-amber-500 text-amber-300",
-            isSpeaking && "border-sky-400 text-sky-300"
+        <form
+          onSubmit={handleSubmit}
+          autoComplete="off"
+          className="flex w-full items-center gap-2 rounded-2xl border border-border bg-[#121826] p-1.5 shadow-lg focus-within:border-sky-400/70"
+        >
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                aria-pressed={handsFree}
+                onClick={() => void onToggleHandsFree()}
+                aria-label={
+                  handsFree ? "Disable hands-free VAD" : "Enable hands-free VAD"
+                }
+                className={cn(
+                  "size-9 shrink-0 rounded-xl",
+                  handsFree
+                    ? "bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                    : "text-slate-400 hover:text-slate-200"
+                )}
+              >
+                {handsFree ? (
+                  <Mic className="size-4" />
+                ) : (
+                  <MicOff className="size-4" />
+                )}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>
+              {handsFree
+                ? "Hands-free VAD active (click to turn off)"
+                : "Enable hands-free continuous voice"}
+            </TooltipContent>
+          </Tooltip>
+
+          <Input
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            placeholder="Message Hermes or hold mic to attach voice…"
+            aria-label="Message Hermes"
+            className="h-9 flex-1 border-0 bg-transparent px-2 text-sm text-slate-100 shadow-none placeholder:text-slate-400 focus-visible:ring-0"
+          />
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                data-state={uiState}
+                aria-label="Attach voice (hold or tap to talk)"
+                onPointerDown={onPttPointerDown}
+                onPointerUp={onPttPointerUp}
+                onPointerCancel={onPttPointerCancel}
+                style={{
+                  transform:
+                    isListening || isSpeaking
+                      ? `scale(${scale.toFixed(3)})`
+                      : undefined,
+                  boxShadow:
+                    isListening || isSpeaking
+                      ? `0 0 ${glowSpread.toFixed(1)}px ${glowColor}`
+                      : undefined,
+                }}
+                className={cn(
+                  "grid size-9 shrink-0 touch-none select-none place-items-center rounded-xl border transition-[border-color,box-shadow,transform] duration-75 outline-none focus-visible:ring-2 focus-visible:ring-sky-400/50",
+                  !isListening &&
+                    !isBusy &&
+                    !isSpeaking &&
+                    "border-border bg-[#0b0f17] text-sky-400 hover:border-sky-400",
+                  isListening &&
+                    "border-emerald-500 bg-emerald-500/15 text-emerald-300",
+                  isBusy && "border-amber-500 bg-amber-500/15 text-amber-300",
+                  isSpeaking && "border-sky-400 bg-sky-400/15 text-sky-300"
+                )}
+              >
+                <Mic className="pointer-events-none size-4" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>Hold or tap to attach voice</TooltipContent>
+          </Tooltip>
+
+          {canStop && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="outline"
+                  onClick={onStop}
+                  aria-label="Stop active run or playback"
+                  className="size-9 shrink-0 rounded-xl border-red-500/50 bg-red-500/10 text-red-300 hover:bg-red-500/20"
+                >
+                  <Square className="size-3.5 fill-current" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>Stop (Esc)</TooltipContent>
+            </Tooltip>
           )}
-        >
-          <Mic className="pointer-events-none size-7" />
-        </button>
 
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={!canStop}
-              onClick={onStop}
-              className="rounded-full bg-[#121826] px-4 text-xs text-slate-200 hover:border-red-400 hover:text-red-300"
-            >
-              <Square className="size-3 fill-current" />
-              <span>Stop</span>
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>Interrupt playback or active run (Esc)</TooltipContent>
-        </Tooltip>
+          <Button
+            type="submit"
+            size="icon"
+            disabled={!text.trim()}
+            aria-label="Send message"
+            className="size-9 shrink-0 rounded-xl bg-sky-400 text-[#07131f] hover:bg-sky-300 disabled:opacity-40"
+          >
+            <Send className="size-4" />
+          </Button>
+        </form>
+
+        <div className="flex items-center justify-between px-1 text-[11px] text-slate-400">
+          <span>{stateText}</span>
+          <span className="hidden sm:inline text-slate-500">
+            {handsFree ? "Hands-Free VAD On" : "Spacebar: hold to speak"}
+          </span>
+        </div>
       </div>
     </footer>
   );

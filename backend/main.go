@@ -804,6 +804,18 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 			session.state = "idle"
 			session.mu.Unlock()
 			session.sendJSON(map[string]any{"type": "state", "state": "idle"})
+		case "project":
+			if pid, ok := data["project_id"].(string); ok && pid != "" {
+				session.stopActiveRun()
+				session.mu.Lock()
+				session.capturing = false
+				session.audioBuf = nil
+				session.history = nil
+				session.sessionKey = "voice-pwa-" + pid
+				session.state = "idle"
+				session.mu.Unlock()
+				session.sendJSON(map[string]any{"type": "state", "state": "idle"})
+			}
 		}
 	}
 }
@@ -843,6 +855,28 @@ func main() {
 	httpClient = &http.Client{Timeout: 60 * time.Second}
 	hermesStreamHTTP = &http.Client{Timeout: 0} // SSE streams can run as long as the agent works
 
+	jwtSecret = []byte(os.Getenv("JWT_SECRET"))
+	if len(jwtSecret) == 0 {
+		logger.Error("JWT_SECRET is required")
+		os.Exit(1)
+	}
+
+	usersFile = os.Getenv("USERS_FILE")
+	if usersFile == "" {
+		usersFile = defaultUsersFile
+	}
+	store, err := newAuthStore(usersFile)
+	if err != nil {
+		logger.Error("failed to load users file", "path", usersFile, "err", err)
+		os.Exit(1)
+	}
+	userStore = store
+
+	corsOrigins = parseOriginList(os.Getenv("CORS_ORIGIN") + "," + os.Getenv("FRONTEND_ORIGIN"))
+	if len(corsOrigins) == 0 {
+		corsOrigins = []string{"http://localhost:3000", "http://127.0.0.1:3000"}
+	}
+
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8000"
@@ -855,13 +889,37 @@ func main() {
 
 	mux.HandleFunc("/health", healthHandler)
 	mux.HandleFunc("/ready", readyHandler)
-	mux.HandleFunc("/ws", wsHandler)
-	mux.HandleFunc("/ws/voice", wsHandler)
+	mux.HandleFunc("/auth/register", registerHandler)
+	mux.HandleFunc("/auth/login", loginHandler)
+	mux.HandleFunc("/auth/me", requireAuth(meHandler))
+	mux.HandleFunc("/ws", requireAuth(wsHandler))
+	mux.HandleFunc("/ws/voice", requireAuth(wsHandler))
 
 	mux.Handle("/src/", http.StripPrefix("/src", http.FileServer(http.Dir(srcDir))))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.ServeFile(w, r, filepath.Join(publicDir, r.URL.Path[1:]))
+		cleanPath := filepath.Clean("/" + r.URL.Path)
+		if cleanPath == "/" {
+			http.ServeFile(w, r, filepath.Join(publicDir, "index.html"))
+			return
+		}
+		rel := strings.TrimPrefix(cleanPath, "/")
+		target := filepath.Join(publicDir, rel)
+		if info, err := os.Stat(target); err == nil && !info.IsDir() {
+			http.ServeFile(w, r, target)
+			return
+		}
+		htmlTarget := target + ".html"
+		if info, err := os.Stat(htmlTarget); err == nil && !info.IsDir() {
+			http.ServeFile(w, r, htmlTarget)
+			return
+		}
+		indexTarget := filepath.Join(target, "index.html")
+		if info, err := os.Stat(indexTarget); err == nil && !info.IsDir() {
+			http.ServeFile(w, r, indexTarget)
+			return
+		}
+		if filepath.Ext(rel) != "" {
+			http.NotFound(w, r)
 			return
 		}
 		http.ServeFile(w, r, filepath.Join(publicDir, "index.html"))
@@ -884,7 +942,7 @@ func main() {
 
 	server := &http.Server{
 		Addr:    ":" + port,
-		Handler: wrapped(mux),
+		Handler: corsMiddleware(wrapped(mux)),
 	}
 
 	go func() {

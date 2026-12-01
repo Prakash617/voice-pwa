@@ -1,4 +1,4 @@
-const CACHE_NAME = 'hermes-voice-nextjs-v1';
+const CACHE_NAME = 'hermes-voice-nextjs-v2';
 const APP_SHELL = [
   '/',
   '/manifest.json',
@@ -34,6 +34,7 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (
     url.pathname.startsWith('/ws') ||
+    url.pathname.startsWith('/auth') ||
     url.pathname === '/health' ||
     url.pathname === '/ready'
   ) {
@@ -46,11 +47,11 @@ self.addEventListener('fetch', (event) => {
         .then((res) => {
           if (res.ok) {
             const copy = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put('/', copy));
+            caches.open(CACHE_NAME).then((c) => c.put(request, copy));
           }
           return res;
         })
-        .catch(() => caches.match('/'))
+        .catch(() => caches.match(request).then((c) => c || caches.match('/')))
     );
     return;
   }

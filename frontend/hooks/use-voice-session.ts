@@ -2,21 +2,31 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { VoiceAudioEngine } from "@/lib/audio-engine";
+import { API_BASE, AuthError, fetchMe } from "@/lib/auth";
+import { useAuth } from "@/components/auth/auth-provider";
 import {
   clearMessages,
   clearOfflineOutbox,
+  createProjectStore,
+  deleteProjectFromDb,
   enqueueOfflineMessage,
+  getActiveProjectId,
   loadMessages,
+  loadProjects,
   loadSettings,
+  migrateLegacyMessagesIfAny,
   readOfflineOutbox,
   registerBackgroundSync,
   saveMessage,
+  saveProject,
   saveSettings,
+  setActiveProjectId as persistActiveProjectId,
 } from "@/lib/storage";
 import {
   ChatMessage,
   ConnectionState,
   DEFAULT_SETTINGS,
+  Project,
   ServerMessage,
   VoiceSettings,
   VoiceState,
@@ -34,7 +44,20 @@ function makeId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
+function getWsUrl(token: string): string {
+  if (API_BASE) {
+    const parsed = new URL(API_BASE, window.location.origin);
+    const proto = parsed.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${parsed.host}/ws/voice?token=${encodeURIComponent(token)}`;
+  }
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}/ws/voice?token=${encodeURIComponent(token)}`;
+}
+
 export function useVoiceSession() {
+  const { token, handleUnauthorized } = useAuth();
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string>("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [settings, setSettings] = useState<VoiceSettings>(DEFAULT_SETTINGS);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
@@ -61,6 +84,7 @@ export function useVoiceSession() {
   const serverStateRef = useRef<VoiceState>("idle");
   const settingsRef = useRef<VoiceSettings>(DEFAULT_SETTINGS);
   const activeAssistantIdRef = useRef<string | null>(null);
+  const activeProjectIdRef = useRef<string>("");
   const vizLevelRef = useRef(0);
   const deferredPromptRef = useRef<BeforeInstallPromptEvent | null>(null);
   const pointerDownAtRef = useRef(0);
@@ -69,6 +93,7 @@ export function useVoiceSession() {
   const manualCapturingRef = useRef(false);
   const vadSpeakingRef = useRef(false);
   const isPlayingRef = useRef(false);
+  const unmountedRef = useRef(false);
 
   const engineRef = useRef<VoiceAudioEngine | null>(null);
   const connectWsRef = useRef<(() => void) | null>(null);
@@ -89,10 +114,42 @@ export function useVoiceSession() {
     }
   }, []);
 
-  const appendAndPersist = useCallback((msg: ChatMessage) => {
-    setMessages((prev) => [...prev, msg]);
-    void saveMessage(msg);
-  }, []);
+  const touchProjectPreview = useCallback(
+    (projectId: string, previewText: string, ts: string) => {
+      const preview = previewText.replace(/\s+/g, " ").trim().slice(0, 120);
+      setProjects((prev) => {
+        const updated = prev.map((p) => {
+          if (p.id !== projectId) return p;
+          const next: Project = {
+            ...p,
+            updatedAt: ts,
+            lastMessagePreview: preview,
+            lastMessageAt: ts,
+          };
+          void saveProject(next);
+          return next;
+        });
+        return [...updated].sort((a, b) =>
+          (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt)
+        );
+      });
+    },
+    []
+  );
+
+  const appendAndPersist = useCallback(
+    (msg: ChatMessage) => {
+      const projectId = activeProjectIdRef.current;
+      setMessages((prev) => [...prev, msg]);
+      if (projectId) {
+        void saveMessage(projectId, msg);
+        if (msg.role === "user" || msg.role === "assistant") {
+          touchProjectPreview(projectId, msg.text, msg.ts);
+        }
+      }
+    },
+    [touchProjectPreview]
+  );
 
   const updateLevel = useCallback((raw: number) => {
     vizLevelRef.current =
@@ -100,16 +157,13 @@ export function useVoiceSession() {
     setAudioLevel(vizLevelRef.current);
   }, []);
 
-  const setSafeUiState = useCallback(
-    (next: VoiceState) => {
-      setUiState(next);
-      if (next === "idle") {
-        vizLevelRef.current = 0;
-        setAudioLevel(0);
-      }
-    },
-    []
-  );
+  const setSafeUiState = useCallback((next: VoiceState) => {
+    setUiState(next);
+    if (next === "idle") {
+      vizLevelRef.current = 0;
+      setAudioLevel(0);
+    }
+  }, []);
 
   const flushOfflineOutbox = useCallback(() => {
     const ws = wsRef.current;
@@ -124,6 +178,7 @@ export function useVoiceSession() {
 
   const handleServerMessage = useCallback(
     (msg: ServerMessage) => {
+      const projectId = activeProjectIdRef.current;
       switch (msg.type) {
         case "state": {
           serverStateRef.current = msg.state;
@@ -155,12 +210,15 @@ export function useVoiceSession() {
                     : m
                 )
               );
-              void saveMessage({
-                id: activeId,
-                role: "assistant",
-                text: msg.text,
-                ts,
-              });
+              if (projectId) {
+                void saveMessage(projectId, {
+                  id: activeId,
+                  role: "assistant",
+                  text: msg.text,
+                  ts,
+                });
+                touchProjectPreview(projectId, msg.text, ts);
+              }
             } else {
               appendAndPersist({
                 id: makeId(),
@@ -314,10 +372,13 @@ export function useVoiceSession() {
           break;
       }
     },
-    [appendAndPersist, setSafeUiState]
+    [appendAndPersist, setSafeUiState, touchProjectPreview]
   );
 
   const connectWs = useCallback(() => {
+    if (!token || unmountedRef.current) {
+      return;
+    }
     if (reconnectTimerRef.current) {
       clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
@@ -334,17 +395,25 @@ export function useVoiceSession() {
       return;
     }
 
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const socket = new WebSocket(`${proto}//${window.location.host}/ws/voice`);
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.close();
+    }
+
+    let opened = false;
+    const socket = new WebSocket(getWsUrl(token));
     socket.binaryType = "arraybuffer";
     wsRef.current = socket;
     setConnState("connecting");
     setConnLabel("Connecting");
 
     socket.onopen = () => {
+      opened = true;
       backoffRef.current = 1000;
       setConnState("online");
       setConnLabel("Connected");
+      if (activeProjectIdRef.current) {
+        sendJson({ type: "project", project_id: activeProjectIdRef.current });
+      }
       pingTimerRef.current = setInterval(() => {
         sendJson({ type: "ping" });
       }, 25000);
@@ -364,7 +433,7 @@ export function useVoiceSession() {
       }
     };
 
-    socket.onclose = () => {
+    socket.onclose = async () => {
       if (pingTimerRef.current) {
         clearInterval(pingTimerRef.current);
         pingTimerRef.current = null;
@@ -372,10 +441,23 @@ export function useVoiceSession() {
       engineRef.current?.clearTimers();
       engineRef.current?.resetCaptureFlags();
       if (wsRef.current === socket) wsRef.current = null;
+      if (unmountedRef.current) return;
+
       const online = typeof navigator === "undefined" || navigator.onLine;
+      if (!opened && online && token) {
+        try {
+          await fetchMe(token);
+        } catch (err) {
+          if (err instanceof AuthError && err.status === 401) {
+            handleUnauthorized();
+            return;
+          }
+        }
+      }
+
       setConnState("offline");
       setConnLabel(online ? "Reconnecting" : "Offline");
-      if (online) {
+      if (online && !unmountedRef.current) {
         reconnectTimerRef.current = setTimeout(() => {
           connectWsRef.current?.();
         }, backoffRef.current);
@@ -386,7 +468,14 @@ export function useVoiceSession() {
     socket.onerror = () => {
       socket.close();
     };
-  }, [flushOfflineOutbox, handleServerMessage, sendJson, setSafeUiState]);
+  }, [
+    flushOfflineOutbox,
+    handleServerMessage,
+    handleUnauthorized,
+    sendJson,
+    setSafeUiState,
+    token,
+  ]);
 
   const interruptAll = useCallback(() => {
     engineRef.current?.stopPlayback();
@@ -472,6 +561,7 @@ export function useVoiceSession() {
           text,
           speak: settingsRef.current.speakTextReplies,
           queuedAt: new Date().toISOString(),
+          projectId: activeProjectIdRef.current,
         });
         await registerBackgroundSync("voice-pwa-sync");
         appendAndPersist({
@@ -532,11 +622,133 @@ export function useVoiceSession() {
     [sendJson]
   );
 
+  const selectProject = useCallback(
+    async (projectId: string) => {
+      if (!projectId || projectId === activeProjectIdRef.current) return;
+      engineRef.current?.stopPlayback();
+      if (manualCapturingRef.current) {
+        engineRef.current?.stopManualCapture(false);
+      }
+      activeAssistantIdRef.current = null;
+      activeProjectIdRef.current = projectId;
+      setActiveProjectId(projectId);
+      persistActiveProjectId(projectId);
+      setMessages([]);
+      const loaded = await loadMessages(projectId);
+      if (activeProjectIdRef.current === projectId) {
+        setMessages(loaded);
+      }
+      sendJson({ type: "project", project_id: projectId });
+      setSafeUiState("idle");
+    },
+    [sendJson, setSafeUiState]
+  );
+
+  const createProject = useCallback(
+    async (name?: string) => {
+      const now = new Date().toISOString();
+      const count = projects.length + 1;
+      const project: Project = {
+        id: makeId(),
+        name: name?.trim() || `Project ${count}`,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await createProjectStore(project.id);
+      await saveProject(project);
+
+      engineRef.current?.stopPlayback();
+      if (manualCapturingRef.current) {
+        engineRef.current?.stopManualCapture(false);
+      }
+      activeAssistantIdRef.current = null;
+      activeProjectIdRef.current = project.id;
+      setProjects((prev) => [project, ...prev]);
+      setActiveProjectId(project.id);
+      persistActiveProjectId(project.id);
+      setMessages([]);
+      sendJson({ type: "project", project_id: project.id });
+      setSafeUiState("idle");
+    },
+    [projects.length, sendJson, setSafeUiState]
+  );
+
+  const renameProject = useCallback(async (projectId: string, name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const now = new Date().toISOString();
+    setProjects((prev) =>
+      prev.map((p) => {
+        if (p.id !== projectId) return p;
+        const updated: Project = { ...p, name: trimmed, updatedAt: now };
+        void saveProject(updated);
+        return updated;
+      })
+    );
+  }, []);
+
+  const deleteProject = useCallback(
+    async (projectId: string) => {
+      await deleteProjectFromDb(projectId);
+      const remaining = projects.filter((p) => p.id !== projectId);
+
+      if (remaining.length === 0) {
+        const now = new Date().toISOString();
+        const fallback: Project = {
+          id: makeId(),
+          name: "General",
+          createdAt: now,
+          updatedAt: now,
+        };
+        await createProjectStore(fallback.id);
+        await saveProject(fallback);
+        setProjects([fallback]);
+        activeProjectIdRef.current = fallback.id;
+        setActiveProjectId(fallback.id);
+        persistActiveProjectId(fallback.id);
+        setMessages([]);
+        sendJson({ type: "project", project_id: fallback.id });
+        setSafeUiState("idle");
+        return;
+      }
+
+      setProjects(remaining);
+      if (activeProjectIdRef.current === projectId) {
+        const nextProject = remaining[0];
+        activeAssistantIdRef.current = null;
+        activeProjectIdRef.current = nextProject.id;
+        setActiveProjectId(nextProject.id);
+        persistActiveProjectId(nextProject.id);
+        const loaded = await loadMessages(nextProject.id);
+        setMessages(loaded);
+        sendJson({ type: "project", project_id: nextProject.id });
+        setSafeUiState("idle");
+      }
+    },
+    [projects, sendJson, setSafeUiState]
+  );
+
   const resetSession = useCallback(() => {
     engineRef.current?.stopPlayback();
     activeAssistantIdRef.current = null;
     setMessages([]);
-    void clearMessages();
+    const projectId = activeProjectIdRef.current;
+    if (projectId) {
+      void clearMessages(projectId);
+      setProjects((prev) =>
+        prev.map((p) => {
+          if (p.id !== projectId) return p;
+          const updated: Project = {
+            ...p,
+            lastMessagePreview: undefined,
+            lastMessageAt: undefined,
+            updatedAt: new Date().toISOString(),
+          };
+          void saveProject(updated);
+          return updated;
+        })
+      );
+    }
     sendJson({ type: "reset" });
     setSafeUiState("idle");
   }, [sendJson, setSafeUiState]);
@@ -618,13 +830,13 @@ export function useVoiceSession() {
     setUpdateAvailable(false);
   }, []);
 
-  // Initialize Audio Engine, load IndexedDB settings & history, then connect WS
   useEffect(() => {
     connectWsRef.current = connectWs;
   }, [connectWs]);
 
   useEffect(() => {
     let active = true;
+    unmountedRef.current = false;
 
     if (!engineRef.current) {
       engineRef.current = new VoiceAudioEngine({
@@ -650,11 +862,48 @@ export function useVoiceSession() {
     }
 
     (async () => {
-      const [loadedSettings, loadedMessages] = await Promise.all([
+      const [loadedSettings, loadedProjects] = await Promise.all([
         loadSettings(),
-        loadMessages(),
+        loadProjects(),
       ]);
       if (!active) return;
+
+      let projectList = loadedProjects;
+      let initialMessages: ChatMessage[] = [];
+
+      if (projectList.length === 0) {
+        const now = new Date().toISOString();
+        const defaultProject: Project = {
+          id: makeId(),
+          name: "General",
+          createdAt: now,
+          updatedAt: now,
+        };
+        await createProjectStore(defaultProject.id);
+        initialMessages = await migrateLegacyMessagesIfAny(defaultProject.id);
+        if (initialMessages.length > 0) {
+          const last = [...initialMessages]
+            .reverse()
+            .find((m) => m.role === "user" || m.role === "assistant");
+          if (last) {
+            defaultProject.lastMessagePreview = last.text.slice(0, 120);
+            defaultProject.lastMessageAt = last.ts;
+            defaultProject.updatedAt = last.ts;
+          }
+        }
+        await saveProject(defaultProject);
+        projectList = [defaultProject];
+      }
+
+      const savedActiveId = getActiveProjectId();
+      const targetProject =
+        projectList.find((p) => p.id === savedActiveId) ?? projectList[0];
+
+      if (initialMessages.length === 0) {
+        initialMessages = await loadMessages(targetProject.id);
+      }
+      if (!active) return;
+
       if (typeof navigator !== "undefined") {
         setIsOnline(navigator.onLine);
       }
@@ -665,14 +914,19 @@ export function useVoiceSession() {
         engineRef.current.vadSilenceMsLimit = loadedSettings.vadSilenceMs;
       }
       setSettingsLoaded(true);
-      if (loadedMessages.length > 0) {
-        setMessages(loadedMessages);
-      }
+
+      setProjects(projectList);
+      activeProjectIdRef.current = targetProject.id;
+      setActiveProjectId(targetProject.id);
+      persistActiveProjectId(targetProject.id);
+      setMessages(initialMessages);
+
       connectWs();
     })();
 
     return () => {
       active = false;
+      unmountedRef.current = true;
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       if (pingTimerRef.current) clearInterval(pingTimerRef.current);
       engineRef.current?.clearTimers();
@@ -681,7 +935,6 @@ export function useVoiceSession() {
     };
   }, [connectWs, sendJson, sendPcm, setSafeUiState, updateLevel]);
 
-  // App badge & background indicator sync
   const showBgIndicator =
     isBackground &&
     connState === "online" &&
@@ -699,7 +952,6 @@ export function useVoiceSession() {
     }
   }, [showBgIndicator]);
 
-  // Global window events (keyboard shortcuts, online/offline, visibility, PWA)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -772,7 +1024,6 @@ export function useVoiceSession() {
     window.addEventListener("beforeinstallprompt", onBeforeInstallPrompt);
     window.addEventListener("appinstalled", onAppInstalled);
 
-    // Service worker registration & update listener
     const onSwMessage = (event: MessageEvent) => {
       if (event.data?.type === "UPDATE_AVAILABLE") {
         setUpdateAvailable(true);
@@ -825,7 +1076,7 @@ export function useVoiceSession() {
   ]);
 
   const stateLabels: Record<VoiceState, string> = {
-    idle: handsFree ? "Hands-free ready" : "Tap or hold to talk",
+    idle: handsFree ? "Hands-free ready" : "Hold mic or Spacebar to speak",
     listening: manualCapturing
       ? "Listening… release or tap to send"
       : "Listening…",
@@ -841,7 +1092,13 @@ export function useVoiceSession() {
   const canStop =
     uiState !== "idle" || isPlaying || manualCapturing || vadSpeaking;
 
+  const activeProject =
+    projects.find((p) => p.id === activeProjectId) ?? projects[0];
+
   return {
+    projects,
+    activeProjectId,
+    activeProject,
     messages,
     settings,
     settingsLoaded,
@@ -857,6 +1114,10 @@ export function useVoiceSession() {
     showBgIndicator,
     updateAvailable,
     canInstall,
+    createProject,
+    selectProject,
+    renameProject,
+    deleteProject,
     sendTextMessage,
     approveCommand,
     toggleHandsFree,
