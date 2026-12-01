@@ -9,7 +9,7 @@ Small, fast, framework-free voice communication Progressive Web App with a Go ba
 | Frontend | Vanilla JS, HTML5, CSS3 |
 | Voice | Web Audio API + WebSocket |
 | PWA | `manifest.json` + Service Worker |
-| Backend | Go 1.23 + `gorilla/websocket` |
+| Backend | Go 1.24 + `gorilla/websocket` |
 | STT | Groq Whisper (`whisper-large-v3-turbo`) |
 | LLM | Groq (`llama-3.1-8b-instant`) |
 | TTS | Groq TTS (`canopylabs/orpheus-v1-english`) |
