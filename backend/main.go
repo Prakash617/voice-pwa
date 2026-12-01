@@ -9,13 +9,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -44,6 +47,11 @@ var (
 	upgrader         = websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool { return true },
 	}
+
+	logger         = slog.New(slog.NewTextHandler(os.Stderr, nil))
+	activeConns    int64
+	maxConns       = 200
+	connRateLimit  = make(chan struct{}, 50)
 )
 
 type historyItem struct {
@@ -815,6 +823,11 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func readyHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"status": "ready"})
+}
+
 func main() {
 	groqAPIKey = os.Getenv("GROQ_API_KEY")
 	hermesAPIURL = strings.TrimRight(os.Getenv("HERMES_API_URL"), "/")
@@ -841,6 +854,7 @@ func main() {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/health", healthHandler)
+	mux.HandleFunc("/ready", readyHandler)
 	mux.HandleFunc("/ws", wsHandler)
 	mux.HandleFunc("/ws/voice", wsHandler)
 
@@ -853,6 +867,41 @@ func main() {
 		http.ServeFile(w, r, filepath.Join(publicDir, "index.html"))
 	})
 
-	log.Printf("Voice PWA backend listening on :%s (hermes=%v)", port, hermesAPIURL != "")
-	log.Fatal(http.ListenAndServe(":"+port, mux))
+	// Wrap with connection counting + rate limiting middleware.
+	wrapped := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if atomic.LoadInt64(&activeConns) >= maxConns {
+				http.Error(w, "server busy", http.StatusServiceUnavailable)
+				return
+			}
+			connRateLimit <- struct{}{}
+			defer func() { <-connRateLimit }()
+			atomic.AddInt64(&activeConns, 1)
+			defer atomic.AddInt64(&activeConns, -1)
+			next.ServeHTTP(w, r)
+		})
+	}
+
+	server := &http.Server{
+		Addr:    ":" + port,
+		Handler: wrapped(mux),
+	}
+
+	go func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+		<-sig
+		logger.Info("shutting down server")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := server.Shutdown(ctx); err != nil {
+			logger.Error("server shutdown error", "err", err)
+		}
+	}()
+
+	logger.Info("Voice PWA backend listening", "port", port, "hermes", hermesAPIURL != "")
+	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		logger.Error("server error", "err", err)
+		os.Exit(1)
+	}
 }

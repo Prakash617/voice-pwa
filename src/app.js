@@ -72,6 +72,13 @@ const el = {
   updateBanner: document.getElementById('updateBanner'),
   updateBtn: document.getElementById('updateBtn'),
   updateDismiss: document.getElementById('updateDismiss'),
+  settingsBtn: document.getElementById('settingsBtn'),
+  settingsPanel: document.getElementById('settingsPanel'),
+  vadSensitivity: document.getElementById('vadSensitivity'),
+  vadSilence: document.getElementById('vadSilence'),
+  ttsVoice: document.getElementById('ttsVoice'),
+  ttsSettingToggle: document.getElementById('ttsSettingToggle'),
+  clearHistoryBtn: document.getElementById('clearHistoryBtn'),
 };
 
 let updateReady = false;
@@ -80,6 +87,97 @@ let ws = null;
 let reconnectTimer = null;
 let pingTimer = null;
 let backoffMs = 1000;
+
+// --- Settings (persisted in IndexedDB) ---
+let settings = {
+  vadThreshold: 0.018,
+  vadSilenceMs: 800,
+  ttsVoice: 'troy',
+  speakTextReplies: false,
+};
+let db = null;
+
+async function openSettingsDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('voice-pwa-settings', 1);
+    req.onupgradeneeded = () => {
+      const d = req.result;
+      if (!d.objectStoreNames.contains('settings')) d.createObjectStore('settings', { keyPath: 'id' });
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function loadSettings() {
+  if (!db) db = await openSettingsDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('settings', 'readonly');
+    const store = tx.objectStore('settings');
+    const req = store.get('default');
+    req.onsuccess = () => {
+      if (req.result) settings = { ...settings, ...req.result };
+      resolve();
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function saveSettings() {
+  if (!db) return;
+  const tx = db.transaction('settings', 'readwrite');
+  tx.objectStore('settings').put({ id: 'default', ...settings });
+  tx.oncomplete = () => {};
+}
+
+// --- Chat history persistence (IndexedDB) ---
+let msgDb = null;
+
+async function openMsgDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('voice-pwa-messages', 1);
+    req.onupgradeneeded = () => {
+      const d = req.result;
+      if (!d.objectStoreNames.contains('messages')) {
+        const store = d.createObjectStore('messages', { keyPath: 'id', autoIncrement: true });
+        store.createIndex('role', 'role', { unique: false });
+        store.createIndex('ts', 'ts', { unique: false });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function saveMessage(role, text, ts) {
+  if (!msgDb) return;
+  const tx = msgDb.transaction('messages', 'readwrite');
+  tx.objectStore('messages').add({ role, text, ts });
+  tx.oncomplete = () => {};
+}
+
+async function loadMessages() {
+  if (!msgDb) return [];
+  return new Promise((resolve, reject) => {
+    const tx = msgDb.transaction('messages', 'readonly');
+    const store = tx.objectStore('messages');
+    const req = store.getAll();
+    req.onsuccess = () => resolve(req.result.sort((a, b) => a.id - b.id));
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function clearMessages() {
+  if (!msgDb) return;
+  const tx = msgDb.transaction('messages', 'readwrite');
+  tx.objectStore('messages').clear();
+}
+
+async function initMsgDb() {
+  msgDb = await openMsgDB();
+  const rows = await loadMessages();
+  for (const row of rows) appendMsg(row.role, row.text);
+}
 
 let audioCtx = null;
 let playAnalyser = null;
@@ -159,8 +257,26 @@ function appendMsg(role, text) {
   const div = document.createElement('div');
   div.className = `msg ${role}`;
   div.textContent = text;
+  const ts = document.createElement('div');
+  ts.className = 'msg-ts';
+  ts.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  div.appendChild(ts);
+  const cp = document.createElement('button');
+  cp.className = 'msg-copy';
+  cp.title = 'Copy';
+  cp.textContent = '⎘';
+  cp.onclick = (e) => {
+    e.stopPropagation();
+    navigator.clipboard.writeText(text).then(() => {
+      const old = cp.textContent;
+      cp.textContent = '✓';
+      setTimeout(() => cp.textContent = old, 900);
+    });
+  };
+  div.appendChild(cp);
   el.log.appendChild(div);
   el.log.scrollTop = el.log.scrollHeight;
+  saveMessage(role, text, new Date().toISOString());
   return div;
 }
 
@@ -268,7 +384,7 @@ function handleMicChunk(pcm, rms) {
         return;
       }
     }
-    if (rms >= VAD_THRESHOLD) {
+    if (rms >= settings.vadThreshold) {
       vadSpeaking = true;
       vadSilenceMs = 0;
       vadSpeechMs = 100;
@@ -290,12 +406,12 @@ function handleMicChunk(pcm, rms) {
 
   sendPcm(pcm);
   setLevel(rms);
-  if (rms >= VAD_THRESHOLD) {
+  if (rms >= settings.vadThreshold) {
     vadSilenceMs = 0;
     vadSpeechMs += 100;
   } else {
     vadSilenceMs += 100;
-    if (vadSilenceMs >= VAD_SILENCE_MS) {
+    if (vadSilenceMs >= settings.vadSilenceMs) {
       vadSpeaking = false;
       vadSilenceMs = 0;
       if (vadSpeechMs >= VAD_MIN_SPEECH_MS) {
@@ -767,4 +883,52 @@ if ('serviceWorker' in navigator) {
   });
 }
 
+// --- Settings panel wiring ---
+function openSettings() {
+  el.settingsPanel.classList.remove('hidden');
+  el.vadSensitivity.value = String(settings.vadThreshold);
+  el.vadSilence.value = String(settings.vadSilenceMs);
+  el.ttsVoice.value = settings.ttsVoice;
+  el.ttsSettingToggle.textContent = settings.speakTextReplies ? 'On' : 'Off';
+  el.ttsSettingToggle.setAttribute('aria-pressed', String(settings.speakTextReplies));
+}
+
+function closeSettings() {
+  el.settingsPanel.classList.add('hidden');
+  saveSettings();
+}
+
+el.settingsBtn.addEventListener('click', openSettings);
+el.settingsPanel.querySelector('.settings-backdrop').addEventListener('click', closeSettings);
+el.settingsPanel.querySelector('.settings-close').addEventListener('click', closeSettings);
+
+el.vadSensitivity.addEventListener('input', () => {
+  settings.vadThreshold = parseFloat(el.vadSensitivity.value);
+});
+el.vadSilence.addEventListener('input', () => {
+  settings.vadSilenceMs = parseInt(el.vadSilence.value, 10);
+});
+el.ttsVoice.addEventListener('change', () => {
+  settings.ttsVoice = el.ttsVoice.value;
+});
+el.ttsSettingToggle.addEventListener('click', () => {
+  settings.speakTextReplies = !settings.speakTextReplies;
+  el.ttsSettingToggle.textContent = settings.speakTextReplies ? 'On' : 'Off';
+  el.ttsSettingToggle.setAttribute('aria-pressed', String(settings.speakTextReplies));
+  el.ttsToggle.setAttribute('aria-pressed', String(settings.speakTextReplies));
+  el.ttsToggle.classList.toggle('active-pill', settings.speakTextReplies);
+  el.ttsToggle.textContent = settings.speakTextReplies ? 'Speak Text: On' : 'Speak Text: Off';
+  speakTextReplies = settings.speakTextReplies;
+});
+el.clearHistoryBtn.addEventListener('click', () => {
+  stopPlayback();
+  el.log.replaceChildren();
+  activeAssistantEl = null;
+  sendJson({ type: 'reset' });
+  setUiState('idle');
+  closeSettings();
+});
+
+await loadSettings();
+await initMsgDb();
 connectWs();
