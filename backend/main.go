@@ -390,7 +390,7 @@ func (s *voiceSession) stopActiveRun() {
 	if runID != "" {
 		go func(id string) {
 			if err := hermesStopRun(id); err != nil {
-				log.Printf("Hermes stop run %s error: %v", id, err)
+				logger.Error("Hermes stop run %s error: %v", id, err)
 			}
 		}(runID)
 	}
@@ -579,7 +579,7 @@ func (s *voiceSession) speakReply(reply string) {
 	ttsAudio, err := s.synthesizeTTS(reply)
 	if err != nil || len(ttsAudio) == 0 {
 		if err != nil && groqAPIKey != "" {
-			log.Printf("TTS error (falling back to browser speech): %v", err)
+			logger.Error("TTS error (falling back to browser speech): %v", err)
 		}
 		s.sendJSON(map[string]any{"type": "tts_fallback", "text": sanitizeForTTS(reply)})
 		s.setState("idle")
@@ -589,7 +589,7 @@ func (s *voiceSession) speakReply(reply string) {
 	s.setState("speaking")
 	s.sendJSON(map[string]any{"type": "audio_start", "format": "wav"})
 	if err := s.sendBinary(ttsAudio); err != nil {
-		log.Printf("WS audio write error: %v", err)
+		logger.Error("WS audio write error: %v", err)
 	}
 	s.sendJSON(map[string]any{"type": "audio_end"})
 	s.setState("idle")
@@ -646,7 +646,7 @@ func (s *voiceSession) submitUserText(text string, speak bool) {
 		runID, err := hermesCreateRun(ctx, text, sKey)
 		if err != nil {
 			cancel()
-			log.Printf("Hermes create run error: %v", err)
+			logger.Error("Hermes create run error: %v", err)
 			s.sendJSON(map[string]any{"type": "error", "message": "Hermes error: " + err.Error()})
 			s.setState("idle")
 			return
@@ -684,7 +684,7 @@ func (s *voiceSession) processVoiceTurn(pcm []byte, sampleRate int) {
 	wav := pcm16ToWAV(pcm, sampleRate)
 	transcript, err := transcribeGroq(wav)
 	if err != nil {
-		log.Printf("STT error: %v", err)
+		logger.Error("STT error: %v", err)
 		s.sendJSON(map[string]any{"type": "error", "message": "Transcription failed: " + err.Error()})
 		s.setState("idle")
 		return
@@ -703,7 +703,7 @@ func (s *voiceSession) processVoiceTurn(pcm []byte, sampleRate int) {
 func wsHandler(w http.ResponseWriter, r *http.Request) {
 	ws, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		log.Printf("websocket upgrade: %v", err)
+		logger.Error("websocket upgrade: %v", err)
 		return
 	}
 	defer ws.Close()
@@ -870,7 +870,7 @@ func main() {
 	// Wrap with connection counting + rate limiting middleware.
 	wrapped := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if atomic.LoadInt64(&activeConns) >= maxConns {
+			if atomic.LoadInt64(&activeConns) >= int64(maxConns) {
 				http.Error(w, "server busy", http.StatusServiceUnavailable)
 				return
 			}
