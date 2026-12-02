@@ -1031,6 +1031,8 @@ func main() {
 	}
 	userStore = store
 
+	_ = configureWebAuthnFromEnv()
+
 	logHub = &logHubType{
 		subs: make(map[chan logEntry]struct{}),
 	}
@@ -1056,6 +1058,10 @@ func main() {
 	mux.HandleFunc("/auth/register", registerHandler)
 	mux.HandleFunc("/auth/login", loginHandler)
 	mux.HandleFunc("/auth/me", requireAuth(meHandler))
+	mux.HandleFunc("/auth/webauthn/register/start", webauthnRegisterStartHandler)
+	mux.HandleFunc("/auth/webauthn/register/finish", webauthnRegisterFinishHandler)
+	mux.HandleFunc("/auth/webauthn/login/start", webauthnLoginStartHandler)
+	mux.HandleFunc("/auth/webauthn/login/finish", webauthnLoginFinishHandler)
 	mux.HandleFunc("/ws", requireAuth(wsHandler))
 	mux.HandleFunc("/ws/voice", requireAuth(wsHandler))
 

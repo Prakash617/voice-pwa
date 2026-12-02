@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/mail"
 	"net/url"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
+	webauthn "github.com/go-webauthn/webauthn/webauthn"
+	"github.com/go-webauthn/webauthn/protocol"
 )
 
 const (
@@ -42,6 +45,9 @@ type user struct {
 	Email        string    `json:"email"`
 	PasswordHash string    `json:"passwordHash"`
 	CreatedAt    time.Time `json:"createdAt"`
+	// WebAuthn credentials for biometric/passkey login
+	WebauthnID     []byte `json:"webauthnId"`
+	Credentials    string `json:"credentials"` // JSON-encoded []webauthn.Credential
 }
 
 type publicUser struct {
@@ -150,6 +156,18 @@ func (s *authStore) create(email, passwordHash string) (user, error) {
 		return user{}, err
 	}
 	return u, nil
+}
+
+func (s *authStore) updateCredentials(userID, credJSON string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, u := range s.users {
+		if u.ID == userID {
+			s.users[i].Credentials = credJSON
+			return s.saveLocked()
+		}
+	}
+	return errors.New("user not found")
 }
 
 func newUserID() string {
@@ -429,4 +447,378 @@ func parseOriginList(raw string) []string {
 		}
 	}
 	return origins
+}
+
+// ---------------------------------------------------------------------------
+// WebAuthn (biometric / passkey login)
+// ---------------------------------------------------------------------------
+
+type webAuthnPending struct {
+	data    []byte // serialized webauthn.SessionData
+	expires time.Time
+	userID  string
+	email   string
+}
+
+type webAuthnSessionStore struct {
+	mu       sync.RWMutex
+	sessions map[string]*webAuthnPending
+}
+
+func newWebAuthnSessionStore() *webAuthnSessionStore {
+	return &webAuthnSessionStore{sessions: make(map[string]*webAuthnPending)}
+}
+
+func (ss *webAuthnSessionStore) store(key string, data []byte, userID, email string) {
+	ss.mu.Lock()
+	ss.sessions[key] = &webAuthnPending{data: data, expires: time.Now().Add(5 * time.Minute), userID: userID, email: email}
+	ss.mu.Unlock()
+}
+
+func (ss *webAuthnSessionStore) consume(key string) (*webAuthnPending, bool) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	s, ok := ss.sessions[key]
+	if !ok || time.Now().After(s.expires) {
+		delete(ss.sessions, key)
+		return nil, false
+	}
+	delete(ss.sessions, key)
+	return s, true
+}
+
+var (
+	wauthn        *webauthn.WebAuthn
+	wauthnSessions = newWebAuthnSessionStore()
+)
+
+func configureWebAuthn(rpID, rpOrigins, rpDisplayName string) error {
+	if rpID == "" || rpOrigins == "" {
+		return nil // WebAuthn not configured
+	}
+	w, err := webauthn.New(&webauthn.Config{
+		RPID:             rpID,
+		RPOrigins:        parseOriginList(rpOrigins),
+		RPDisplayName:    rpDisplayName,
+		AuthenticatorSelection: protocol.AuthenticatorSelection{
+			RequireResidentKey:      ptr(false),
+			UserVerification:        protocol.VerificationPreferred,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	wauthn = w
+	return nil
+}
+
+func configureWebAuthnFromEnv() error {
+	return configureWebAuthn(
+		os.Getenv("WEBAUTHN_RP_ID"),
+		os.Getenv("WEBAUTHN_RP_ORIGINS"),
+		os.Getenv("WEBAUTHN_RP_NAME"),
+	)
+}
+
+func ptr(b bool) *bool { return &b }
+
+func userToWebauthn(u user) webAuthnUser {
+	return webAuthnUser{id: []byte(u.ID), name: u.Email, displayName: u.Email, credentials: []webauthn.Credential{}}
+}
+
+type webAuthnUser struct {
+	id            []byte
+	name          string
+	displayName   string
+	credentials   []webauthn.Credential
+}
+
+func (u webAuthnUser) WebAuthnID() []byte { return u.id }
+func (u webAuthnUser) WebAuthnName() string { return u.name }
+func (u webAuthnUser) WebAuthnDisplayName() string { return u.displayName }
+func (u webAuthnUser) WebAuthnCredentials() []webauthn.Credential {
+	if u.credentials == nil {
+		return []webauthn.Credential{}
+	}
+	return u.credentials
+}
+
+func (u *webAuthnUser) setCredentials(rawJSON string) {
+	if rawJSON == "" {
+		u.credentials = []webauthn.Credential{}
+		return
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &u.credentials); err != nil {
+		u.credentials = []webauthn.Credential{}
+	}
+}
+
+func credentialsJSON(creds []webauthn.Credential) (string, error) {
+	b, err := json.Marshal(creds)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+type webauthnRegisterStartRequest struct {
+	Email string `json:"email"`
+}
+
+type webauthnRegisterStartResponse struct {
+	ChallengeKey string                      `json:"challengeKey"`
+	Options      protocol.CredentialCreation `json:"options"`
+}
+
+type webauthnRegisterFinishRequest struct {
+	Email       string `json:"email"`
+	ChallengeKey string `json:"challengeKey"`
+	Credential   string `json:"credential"`
+}
+
+type webauthnLoginStartRequest struct {
+	Email string `json:"email"`
+}
+
+type webauthnLoginStartResponse struct {
+	ChallengeKey string                    `json:"challengeKey"`
+	Options      protocol.CredentialAssertion `json:"options"`
+}
+
+type webauthnLoginFinishRequest struct {
+	Email       string `json:"email"`
+	ChallengeKey string `json:"challengeKey"`
+	Credential   string `json:"credential"`
+}
+
+func webauthnRegisterStartHandler(w http.ResponseWriter, r *http.Request) {
+	if wauthn == nil {
+		writeError(w, http.StatusNotImplemented, "WebAuthn not configured")
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req webauthnRegisterStartRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	u, found := userStore.findByEmail(req.Email)
+	if !found {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+
+	wu := userToWebauthn(u)
+	wu.setCredentials(u.Credentials)
+
+	creation, session, err := wauthn.BeginRegistration(wu,
+		webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
+			RequireResidentKey:      ptr(false),
+			UserVerification:        protocol.VerificationPreferred,
+		}),
+	)
+	if err != nil {
+		logger.Error("webauthn begin registration failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "could not begin registration")
+		return
+	}
+
+	sessionData, err := json.Marshal(session)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not serialize session")
+		return
+	}
+
+	key := session.Challenge
+	wauthnSessions.store(key, sessionData, u.ID, u.Email)
+
+	writeJSON(w, http.StatusOK, webauthnRegisterStartResponse{
+		ChallengeKey: key,
+		Options:      *creation,
+	})
+}
+
+func webauthnRegisterFinishHandler(w http.ResponseWriter, r *http.Request) {
+	if wauthn == nil {
+		writeError(w, http.StatusNotImplemented, "WebAuthn not configured")
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req webauthnRegisterFinishRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	u, found := userStore.findByEmail(req.Email)
+	if !found {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+
+	pending, ok := wauthnSessions.consume(req.ChallengeKey)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "challenge expired or invalid")
+		return
+	}
+	if pending.userID != u.ID {
+		writeError(w, http.StatusBadRequest, "challenge does not match user")
+		return
+	}
+
+	var session webauthn.SessionData
+	if err := json.Unmarshal(pending.data, &session); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid session data")
+		return
+	}
+
+	credentialJSON := req.Credential
+	r.Body = io.NopCloser(bytes.NewBufferString(credentialJSON))
+	r.ContentLength = int64(len(credentialJSON))
+
+	credential, err := wauthn.FinishRegistration(userToWebauthn(u), session, r)
+	if err != nil {
+		logger.Error("webauthn finish registration failed", "err", err)
+		writeError(w, http.StatusBadRequest, "registration failed")
+		return
+	}
+
+	creds := []webauthn.Credential{*credential}
+	if u.Credentials != "" {
+		var existing []webauthn.Credential
+		if err := json.Unmarshal([]byte(u.Credentials), &existing); err == nil {
+			creds = append(existing, creds...)
+		}
+	}
+	credJSON, err := credentialsJSON(creds)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not store credentials")
+		return
+	}
+
+	if err := userStore.updateCredentials(u.ID, credJSON); err != nil {
+		logger.Error("webauthn store credentials failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "could not store credentials")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "registered"})
+}
+
+func webauthnLoginStartHandler(w http.ResponseWriter, r *http.Request) {
+	if wauthn == nil {
+		writeError(w, http.StatusNotImplemented, "WebAuthn not configured")
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req webauthnLoginStartRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	u, found := userStore.findByEmail(req.Email)
+	if !found {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+	if u.Credentials == "" {
+		writeError(w, http.StatusBadRequest, "no biometric credentials registered")
+		return
+	}
+
+	wu := userToWebauthn(u)
+	wu.setCredentials(u.Credentials)
+
+	login, session, err := wauthn.BeginLogin(wu,
+		webauthn.WithAllowedCredentials(webauthn.Credentials(wu.WebAuthnCredentials()).CredentialDescriptors()),
+		webauthn.WithUserVerification(protocol.VerificationPreferred),
+	)
+	if err != nil {
+		logger.Error("webauthn begin login failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "could not begin login")
+		return
+	}
+
+	sessionData, err := json.Marshal(session)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not serialize session")
+		return
+	}
+
+	key := session.Challenge
+	wauthnSessions.store(key, sessionData, u.ID, u.Email)
+
+	writeJSON(w, http.StatusOK, webauthnLoginStartResponse{
+		ChallengeKey: key,
+		Options:      *login,
+	})
+}
+
+func webauthnLoginFinishHandler(w http.ResponseWriter, r *http.Request) {
+	if wauthn == nil {
+		writeError(w, http.StatusNotImplemented, "WebAuthn not configured")
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req webauthnLoginFinishRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	u, found := userStore.findByEmail(req.Email)
+	if !found {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+
+	pending, ok := wauthnSessions.consume(req.ChallengeKey)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "challenge expired or invalid")
+		return
+	}
+	if pending.userID != u.ID {
+		writeError(w, http.StatusBadRequest, "challenge does not match user")
+		return
+	}
+
+	credentialJSON := req.Credential
+	r.Body = io.NopCloser(bytes.NewBufferString(credentialJSON))
+	r.ContentLength = int64(len(credentialJSON))
+
+	var session webauthn.SessionData
+	if err := json.Unmarshal(pending.data, &session); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid session data")
+		return
+	}
+
+	_, err := wauthn.FinishLogin(userToWebauthn(u), session, r)
+	if err != nil {
+		logger.Error("webauthn finish login failed", "err", err)
+		writeError(w, http.StatusBadRequest, "login failed")
+		return
+	}
+
+	token, err := issueToken(u)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not create session")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token": token,
+		"user":  u.public(),
+	})
 }

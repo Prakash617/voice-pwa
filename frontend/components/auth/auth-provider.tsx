@@ -30,6 +30,7 @@ interface AuthContextType {
   loading: boolean;
   login: (email: string, password: string) => Promise<void>;
   register: (email: string, password: string) => Promise<void>;
+  setSession: (token: string, user: AuthUser) => void;
   logout: () => void;
   handleUnauthorized: () => void;
 }
@@ -108,6 +109,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(res.user);
   }, []);
 
+  const doSetSession = useCallback((newToken: string, newUser: AuthUser) => {
+    setToken(newToken);
+    setStoredUser(newUser);
+    setTokenState(newToken);
+    setUser(newUser);
+  }, []);
+
   const doLogout = useCallback(() => {
     clearSessionAndRedirect();
   }, [clearSessionAndRedirect]);
@@ -121,6 +129,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         loading,
         login: doLogin,
         register: doRegister,
+        setSession: doSetSession,
         logout: doLogout,
         handleUnauthorized: clearSessionAndRedirect,
       }}

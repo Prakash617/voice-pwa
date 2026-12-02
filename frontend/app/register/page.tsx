@@ -3,8 +3,14 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Loader2, Mic } from "lucide-react";
+import {
+  create as webauthnCreate,
+  supported as webauthnSupported,
+  type CredentialCreationOptionsJSON,
+} from "@github/webauthn-json";
+import { CheckCircle2, Fingerprint, Loader2, Mic } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
+import { webauthnRegisterFinish, webauthnRegisterStart } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -23,14 +29,16 @@ export default function RegisterPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [passkeyStep, setPasskeyStep] = useState(false);
+  const [passkeyLoading, setPasskeyLoading] = useState(false);
 
   useEffect(() => {
-    if (!loading && isAuthenticated) {
+    if (!loading && isAuthenticated && !passkeyStep) {
       router.replace("/");
     }
-  }, [isAuthenticated, loading, router]);
+  }, [isAuthenticated, loading, passkeyStep, router]);
 
-  if (loading || isAuthenticated) {
+  if (loading || (isAuthenticated && !passkeyStep)) {
     return (
       <div className="min-h-dvh flex items-center justify-center bg-[#0b0f17] text-slate-400">
         <Loader2 className="size-6 animate-spin text-sky-400" />
@@ -46,15 +54,111 @@ export default function RegisterPage() {
       return;
     }
     setSubmitting(true);
+    setPasskeyStep(true);
     try {
-      await register(email, password);
-      router.replace("/");
+      await register(email.trim(), password);
     } catch (err) {
+      setPasskeyStep(false);
       setError(err instanceof Error ? err.message : "Registration failed");
     } finally {
       setSubmitting(false);
     }
   };
+
+  const handlePasskeySetup = async () => {
+    setError("");
+    if (!webauthnSupported()) {
+      setError("Biometrics / passkeys are not supported in this browser");
+      return;
+    }
+    setPasskeyLoading(true);
+    try {
+      const trimmedEmail = email.trim();
+      const { challengeKey, options } =
+        await webauthnRegisterStart(trimmedEmail);
+      const creationOptions: CredentialCreationOptionsJSON =
+        "publicKey" in options
+          ? options
+          : {
+              publicKey:
+                options as unknown as CredentialCreationOptionsJSON["publicKey"],
+            };
+      const credential = await webauthnCreate(creationOptions);
+      await webauthnRegisterFinish(trimmedEmail, challengeKey, credential);
+      router.replace("/");
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "NotAllowedError") {
+        setError("Passkey setup was cancelled or timed out");
+      } else {
+        setError(
+          err instanceof Error ? err.message : "Failed to set up passkey"
+        );
+      }
+    } finally {
+      setPasskeyLoading(false);
+    }
+  };
+
+  if (passkeyStep && isAuthenticated) {
+    return (
+      <div className="min-h-dvh flex items-center justify-center bg-[#0b0f17] px-4 py-8">
+        <Card className="w-full max-w-md border-border bg-[#121826] text-slate-200 shadow-2xl">
+          <CardHeader className="text-center pb-2">
+            <div className="mx-auto mb-3 flex size-12 items-center justify-center rounded-full border border-emerald-400/30 bg-emerald-400/10 text-emerald-400">
+              <CheckCircle2 className="size-5" />
+            </div>
+            <CardTitle className="text-xl font-semibold text-slate-100">
+              Set up biometrics / passkey
+            </CardTitle>
+            <CardDescription className="text-xs text-slate-400">
+              Account created for {email.trim()}. Add a passkey for faster
+              biometric sign-in on this device.
+            </CardDescription>
+          </CardHeader>
+
+          <CardContent className="pt-4 space-y-3">
+            {error && (
+              <div
+                role="alert"
+                className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300"
+              >
+                {error}
+              </div>
+            )}
+
+            <Button
+              type="button"
+              disabled={passkeyLoading}
+              onClick={handlePasskeySetup}
+              className="h-10 w-full font-medium"
+            >
+              {passkeyLoading ? (
+                <>
+                  <Loader2 className="size-4 animate-spin" />
+                  Setting up passkey…
+                </>
+              ) : (
+                <>
+                  <Fingerprint className="size-4" />
+                  Set up biometrics / passkey
+                </>
+              )}
+            </Button>
+
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={passkeyLoading}
+              onClick={() => router.replace("/")}
+              className="h-10 w-full text-slate-400 hover:text-slate-200"
+            >
+              Skip for now
+            </Button>
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-dvh flex items-center justify-center bg-[#0b0f17] px-4 py-8">

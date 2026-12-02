@@ -3,8 +3,19 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Loader2, Mic } from "lucide-react";
+import {
+  get as webauthnGet,
+  supported as webauthnSupported,
+  type CredentialRequestOptionsJSON,
+} from "@github/webauthn-json";
+import { Fingerprint, Loader2, Mic } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
+import {
+  setStoredUser,
+  setToken,
+  webauthnLoginFinish,
+  webauthnLoginStart,
+} from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -18,11 +29,12 @@ import { Input } from "@/components/ui/input";
 
 export default function LoginPage() {
   const router = useRouter();
-  const { login, isAuthenticated, loading } = useAuth();
+  const { login, setSession, isAuthenticated, loading } = useAuth();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [biometricLoading, setBiometricLoading] = useState(false);
 
   useEffect(() => {
     if (!loading && isAuthenticated) {
@@ -49,6 +61,49 @@ export default function LoginPage() {
       setError(err instanceof Error ? err.message : "Login failed");
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handlePasskeyLogin = async () => {
+    setError("");
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail) {
+      setError("Please enter your email address to sign in with a passkey");
+      return;
+    }
+    if (!webauthnSupported()) {
+      setError("Biometrics / passkeys are not supported in this browser");
+      return;
+    }
+    setBiometricLoading(true);
+    try {
+      const { challengeKey, options } = await webauthnLoginStart(trimmedEmail);
+      const requestOptions: CredentialRequestOptionsJSON =
+        "publicKey" in options
+          ? options
+          : {
+              publicKey: options as unknown as NonNullable<
+                CredentialRequestOptionsJSON["publicKey"]
+              >,
+            };
+      const credential = await webauthnGet(requestOptions);
+      const res = await webauthnLoginFinish(
+        trimmedEmail,
+        challengeKey,
+        credential
+      );
+      setToken(res.token);
+      setStoredUser(res.user);
+      setSession(res.token, res.user);
+      router.replace("/");
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "NotAllowedError") {
+        setError("Passkey verification was cancelled or timed out");
+      } else {
+        setError(err instanceof Error ? err.message : "Biometric login failed");
+      }
+    } finally {
+      setBiometricLoading(false);
     }
   };
 
@@ -118,7 +173,7 @@ export default function LoginPage() {
 
             <Button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || biometricLoading}
               className="h-10 w-full font-medium"
             >
               {submitting ? (
@@ -131,6 +186,35 @@ export default function LoginPage() {
               )}
             </Button>
           </form>
+
+          <div className="relative my-4">
+            <div className="absolute inset-0 flex items-center">
+              <span className="w-full border-t border-border" />
+            </div>
+            <div className="relative flex justify-center text-[11px] uppercase">
+              <span className="bg-[#121826] px-2 text-slate-400">or</span>
+            </div>
+          </div>
+
+          <Button
+            type="button"
+            variant="outline"
+            disabled={submitting || biometricLoading}
+            onClick={handlePasskeyLogin}
+            className="h-10 w-full font-medium"
+          >
+            {biometricLoading ? (
+              <>
+                <Loader2 className="size-4 animate-spin" />
+                Verifying passkey…
+              </>
+            ) : (
+              <>
+                <Fingerprint className="size-4" />
+                Login with biometrics / passkey
+              </>
+            )}
+          </Button>
         </CardContent>
 
         <CardFooter className="justify-center border-border bg-[#0f1522] py-3.5 text-xs text-slate-400">

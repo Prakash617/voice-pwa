@@ -1,3 +1,10 @@
+import type {
+  CredentialCreationOptionsJSON,
+  CredentialRequestOptionsJSON,
+  PublicKeyCredentialWithAssertionJSON,
+  PublicKeyCredentialWithAttestationJSON,
+} from "@github/webauthn-json";
+
 export const API_BASE =
   typeof process !== "undefined" && process.env.NEXT_PUBLIC_API_BASE
     ? process.env.NEXT_PUBLIC_API_BASE.replace(/\/+$/, "")
@@ -102,6 +109,98 @@ export async function fetchMe(token: string): Promise<{ user: AuthUser }> {
   });
   if (!res.ok) {
     throw new AuthError("Session invalid", res.status);
+  }
+  return res.json();
+}
+
+export interface WebAuthnRegisterStartResponse {
+  challengeKey: string;
+  options: CredentialCreationOptionsJSON;
+}
+
+export interface WebAuthnRegisterFinishResponse {
+  status: string;
+}
+
+export interface WebAuthnLoginStartResponse {
+  challengeKey: string;
+  options: CredentialRequestOptionsJSON;
+}
+
+export async function webauthnRegisterStart(
+  email: string
+): Promise<WebAuthnRegisterStartResponse> {
+  const res = await fetch(`${API_BASE}/auth/webauthn/register/start`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email }),
+  });
+  if (!res.ok) {
+    const err = await res
+      .json()
+      .catch(() => ({ error: "Failed to start passkey registration" }));
+    throw new AuthError(
+      err.error || "Failed to start passkey registration",
+      res.status
+    );
+  }
+  return res.json();
+}
+
+export async function webauthnRegisterFinish(
+  email: string,
+  challengeKey: string,
+  credential: PublicKeyCredentialWithAttestationJSON
+): Promise<WebAuthnRegisterFinishResponse> {
+  const res = await fetch(`${API_BASE}/auth/webauthn/register/finish`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, challengeKey, credential }),
+  });
+  if (!res.ok) {
+    const err = await res
+      .json()
+      .catch(() => ({ error: "Passkey registration failed" }));
+    throw new AuthError(err.error || "Passkey registration failed", res.status);
+  }
+  return res.json();
+}
+
+export async function webauthnLoginStart(
+  email: string
+): Promise<WebAuthnLoginStartResponse> {
+  const res = await fetch(`${API_BASE}/auth/webauthn/login/start`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email }),
+  });
+  if (!res.ok) {
+    const err = await res
+      .json()
+      .catch(() => ({ error: "Failed to start biometric login" }));
+    throw new AuthError(
+      err.error || "Failed to start biometric login",
+      res.status
+    );
+  }
+  return res.json();
+}
+
+export async function webauthnLoginFinish(
+  email: string,
+  challengeKey: string,
+  credential: PublicKeyCredentialWithAssertionJSON
+): Promise<AuthResponse> {
+  const res = await fetch(`${API_BASE}/auth/webauthn/login/finish`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, challengeKey, credential }),
+  });
+  if (!res.ok) {
+    const err = await res
+      .json()
+      .catch(() => ({ error: "Biometric login failed" }));
+    throw new AuthError(err.error || "Biometric login failed", res.status);
   }
   return res.json();
 }
