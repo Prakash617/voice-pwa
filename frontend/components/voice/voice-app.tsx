@@ -7,6 +7,7 @@ import { ProjectSidebar } from "@/components/voice/project-sidebar";
 import { SettingsDialog } from "@/components/voice/settings-dialog";
 import { UpdateBanner } from "@/components/voice/update-banner";
 import { VoiceDock } from "@/components/voice/voice-dock";
+import { LiveLogsDrawer } from "@/components/voice/live-logs-drawer";
 import { useVoiceSession } from "@/hooks/use-voice-session";
 
 export function VoiceApp() {
@@ -42,6 +43,9 @@ export function VoiceApp() {
     handlePttPointerDown,
     handlePttPointerUp,
     handlePttPointerCancel,
+    pttDraft,
+    setPttDraft,
+    sendPttDraft,
     installPwa,
     applySwUpdate,
     dismissUpdate,
@@ -92,6 +96,9 @@ export function VoiceApp() {
           handsFree={handsFree}
           canStop={canStop}
           audioLevel={audioLevel}
+          pttDraft={pttDraft}
+          setPttDraft={setPttDraft}
+          sendPttDraft={sendPttDraft}
           onSendText={sendTextMessage}
           onToggleHandsFree={toggleHandsFree}
           onStop={interruptAll}
@@ -99,6 +106,8 @@ export function VoiceApp() {
           onPttPointerUp={handlePttPointerUp}
           onPttPointerCancel={handlePttPointerCancel}
         />
+
+        <LiveLogsDrawer />
       </div>
 
       <SettingsDialog

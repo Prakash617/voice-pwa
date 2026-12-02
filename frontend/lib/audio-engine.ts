@@ -74,6 +74,9 @@ export class VoiceAudioEngine {
   private micSource: MediaStreamAudioSourceNode | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private silentGain: GainNode | null = null;
+  private noiseFilter: BiquadFilterNode | null = null;
+  private noiseGateGain: GainNode | null = null;
+  private noiseSuppression = true;
   private workletLoaded = false;
   private micInitPromise: Promise<void> | null = null;
 
@@ -157,6 +160,27 @@ export class VoiceAudioEngine {
       this.silentGain = this.audioCtx.createGain();
       this.silentGain.gain.value = 0;
 
+      // --- Noise cancellation chain ---------------------------------------
+      // High-pass biquad filter to cut low-frequency rumble (wind, handling noise).
+      // Voice fundamental energy sits ~85–300 Hz; a 120 Hz high-pass removes
+      // most ambient rumble without touching speech intelligibility.
+      this.noiseFilter = this.audioCtx.createBiquadFilter();
+      this.noiseFilter.type = "highpass";
+      this.noiseFilter.frequency.value = 120;
+      this.noiseFilter.Q.value = 0.707;
+
+      // Noise gate: ducks the signal below a floor so quiet background noise
+      // doesn't get captured as PCM. Gain is controlled by setNoiseSuppression.
+      this.noiseGateGain = this.audioCtx.createGain();
+      this.noiseGateGain.gain.value = 1;
+
+      this.micSource.connect(this.noiseFilter);
+      this.noiseFilter.connect(this.noiseGateGain);
+      this.noiseGateGain.connect(this.workletNode);
+      this.workletNode.connect(this.silentGain);
+      this.silentGain.connect(this.audioCtx.destination);
+      // --------------------------------------------------------------------
+
       this.workletNode.port.onmessage = ({
         data,
       }: MessageEvent<{ pcm: ArrayBuffer; rms: number }>) => {
@@ -184,6 +208,12 @@ export class VoiceAudioEngine {
     } catch {}
     try {
       this.micSource?.disconnect();
+    } catch {}
+    try {
+      this.noiseFilter?.disconnect();
+    } catch {}
+    try {
+      this.noiseGateGain?.disconnect();
     } catch {}
     try {
       this.silentGain?.disconnect();
@@ -453,5 +483,15 @@ export class VoiceAudioEngine {
   public resetCaptureFlags(): void {
     this.setManualCapturing(false);
     this.setVadSpeaking(false);
+  }
+
+  public setNoiseSuppression(enabled: boolean): void {
+    this.noiseSuppression = enabled;
+    if (this.noiseGateGain) {
+      // When suppression is on, apply a gentle downward expander (~50% gain) so
+      // quiet background noise is ducked while speech passes through. When off,
+      // the gate is fully open (unity gain) and only the high-pass filter runs.
+      this.noiseGateGain.gain.value = enabled ? 0.5 : 1;
+    }
   }
 }

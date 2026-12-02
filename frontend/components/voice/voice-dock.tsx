@@ -20,6 +20,9 @@ interface VoiceDockProps {
   handsFree: boolean;
   canStop: boolean;
   audioLevel: number;
+  pttDraft: string;
+  setPttDraft: (text: string) => void;
+  sendPttDraft: () => Promise<void>;
   onSendText: (text: string) => Promise<void>;
   onToggleHandsFree: () => Promise<void>;
   onStop: () => void;
@@ -34,6 +37,9 @@ export function VoiceDock({
   handsFree,
   canStop,
   audioLevel,
+  pttDraft,
+  setPttDraft,
+  sendPttDraft,
   onSendText,
   onToggleHandsFree,
   onStop,
@@ -82,6 +88,29 @@ export function VoiceDock({
             </Button>
           ))}
         </div>
+
+        {pttDraft && (
+          <div className="flex w-full items-center gap-2 rounded-2xl border border-amber-500/40 bg-amber-500/10 p-2 shadow-lg focus-within:border-amber-400/70">
+            <Input
+              value={pttDraft}
+              onChange={(e) => setPttDraft(e.target.value)}
+              placeholder="Voice draft — review then send…"
+              aria-label="Voice draft"
+              className="h-9 flex-1 border-0 bg-transparent px-2 text-sm text-slate-100 shadow-none placeholder:text-amber-200 focus-visible:ring-0"
+            />
+            <Button
+              type="button"
+              size="icon"
+              variant="outline"
+              onClick={() => void sendPttDraft()}
+              disabled={!pttDraft.trim()}
+              aria-label="Send voice draft"
+              className="size-9 shrink-0 rounded-xl border-amber-400 bg-amber-500/20 text-amber-300 hover:bg-amber-500/30 disabled:opacity-40"
+            >
+              <Send className="size-4" />
+            </Button>
+          </div>
+        )}
 
         <form
           onSubmit={handleSubmit}

@@ -92,3 +92,10 @@ export type ServerMessage =
       choice: string;
     }
   | { type: "error"; message?: string };
+
+export interface LogEntry {
+  ts: string;
+  level: string;
+  source: string;
+  msg: string;
+}

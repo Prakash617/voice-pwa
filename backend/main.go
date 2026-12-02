@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,7 +53,101 @@ var (
 	activeConns    int64
 	maxConns       = 200
 	connRateLimit  = make(chan struct{}, 50)
+
+	// logHub broadcasts live terminal/tool/sub-agent log lines to all
+	// connected clients (voice WebSocket + SSE /logs/stream).
+	logHub      *logHubType
 )
+
+const (
+	maxLogEntries = 2000
+)
+
+// logEntry is a single structured log line.
+type logEntry struct {
+	Ts     string `json:"ts"`
+	Level  string `json:"level"` // info, warn, error, debug
+	Source string `json:"source"` // e.g. hermes, antigravity, opencode, terminal, system
+	Msg    string `json:"msg"`
+}
+
+// logHubType fans out log entries to subscriber channels and keeps a ring buffer.
+type logHubType struct {
+	mu        sync.RWMutex
+	subs      map[chan logEntry]struct{}
+	buffer    []logEntry
+	bufHead   int
+	bufCount  int
+}
+
+// Log writes a structured entry to the hub and fans it out to all subscribers.
+func (h *logHubType) Log(level, source, msg string) {
+	entry := logEntry{
+		Ts:     time.Now().UTC().Format(time.RFC3339Nano),
+		Level:  level,
+		Source: source,
+		Msg:    msg,
+	}
+	h.mu.Lock()
+	if h.buffer == nil {
+		h.buffer = make([]logEntry, maxLogEntries)
+	}
+	h.buffer[h.bufHead] = entry
+	h.bufHead = (h.bufHead + 1) % maxLogEntries
+	if h.bufCount < maxLogEntries {
+		h.bufCount++
+	}
+	subs := make([]chan logEntry, 0, len(h.subs))
+	for ch := range h.subs {
+		subs = append(subs, ch)
+	}
+	h.mu.Unlock()
+
+	for _, ch := range subs {
+		select {
+		case ch <- entry:
+		default: // don't block on a slow subscriber
+		}
+	}
+}
+
+// subscribe returns a channel that receives new log entries.
+func (h *logHubType) subscribe() chan logEntry {
+	ch := make(chan logEntry, 64)
+	h.mu.Lock()
+	h.subs[ch] = struct{}{}
+	h.mu.Unlock()
+	return ch
+}
+
+// unsubscribe removes a subscriber channel.
+func (h *logHubType) unsubscribe(ch chan logEntry) {
+	h.mu.Lock()
+	delete(h.subs, ch)
+	close(ch)
+	h.mu.Unlock()
+}
+
+// recent returns the last n buffered entries in chronological order.
+func (h *logHubType) recent(n int) []logEntry {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.bufCount == 0 {
+		return nil
+	}
+	n = min(n, h.bufCount)
+	out := make([]logEntry, 0, n)
+	// buffer is circular: oldest is at bufHead (mod) when full, else at 0.
+	start := 0
+	if h.bufCount == maxLogEntries {
+		start = h.bufHead
+	}
+	for i := 0; i < n; i++ {
+		idx := (start + i) % maxLogEntries
+		out = append(out, h.buffer[idx])
+	}
+	return out
+}
 
 type historyItem struct {
 	Role    string `json:"role"`
@@ -465,6 +560,7 @@ func (s *voiceSession) streamHermesRun(ctx context.Context, runID string, speak 
 				"preview":      preview,
 				"tool_call_id": callID,
 			})
+			logHub.Log("info", "hermes", fmt.Sprintf("tool.started %s: %s (call=%s)", toolName, preview, callID))
 		case "tool.completed":
 			toolName, _ := ev["tool"].(string)
 			callID, _ := ev["tool_call_id"].(string)
@@ -476,6 +572,11 @@ func (s *voiceSession) streamHermesRun(ctx context.Context, runID string, speak 
 				"error":        isErr,
 				"tool_call_id": callID,
 			})
+			if isErr {
+				logHub.Log("error", "hermes", fmt.Sprintf("tool.completed %s (call=%s) errored", toolName, callID))
+			} else {
+				logHub.Log("info", "hermes", fmt.Sprintf("tool.completed %s (call=%s)", toolName, callID))
+			}
 		case "approval.request":
 			s.sendJSON(map[string]any{
 				"type":        "approval_request",
@@ -497,15 +598,18 @@ func (s *voiceSession) streamHermesRun(ctx context.Context, runID string, speak 
 			if out, ok := ev["output"].(string); ok && out != "" {
 				finalOutput = out
 			}
+			logHub.Log("info", "hermes", "run.completed")
 		case "run.failed":
 			terminalStatus = "failed"
 			errMsg, _ := ev["error"].(string)
 			if errMsg == "" {
 				errMsg = "Hermes run failed"
 			}
+			logHub.Log("error", "hermes", fmt.Sprintf("run.failed: %s", errMsg))
 			s.sendJSON(map[string]any{"type": "error", "message": errMsg})
 		case "run.cancelled", "run.interrupted":
 			terminalStatus = "cancelled"
+			logHub.Log("warn", "hermes", "run.cancelled")
 			s.sendJSON(map[string]any{"type": "system", "text": "Stopped."})
 		}
 		if terminalStatus != "" {
@@ -681,6 +785,7 @@ func (s *voiceSession) submitUserText(text string, speak bool) {
 
 func (s *voiceSession) processVoiceTurn(pcm []byte, sampleRate int) {
 	s.setState("transcribing")
+	logHub.Log("info", "voice", "voice turn started")
 	wav := pcm16ToWAV(pcm, sampleRate)
 	transcript, err := transcribeGroq(wav)
 	if err != nil {
@@ -711,6 +816,8 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 	session := newVoiceSession(ws)
 	defer session.stopActiveRun()
 	session.sendJSON(map[string]any{"type": "state", "state": "idle"})
+	logHub.Log("info", "voice", "websocket connected")
+	defer logHub.Log("info", "voice", "websocket disconnected")
 
 	for {
 		msgType, msg, err := ws.ReadMessage()
@@ -840,6 +947,58 @@ func readyHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]any{"status": "ready"})
 }
 
+// logStreamHandler SSE-streams live log entries to the frontend.
+func logStreamHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	// Send recent backlog first.
+	recent := logHub.recent(200)
+	for _, e := range recent {
+		b, _ := json.Marshal(e)
+		fmt.Fprintf(w, "data: %s\n\n", b)
+	}
+	flusher.Flush()
+
+	ch := logHub.subscribe()
+	defer logHub.unsubscribe(ch)
+
+	ctx := r.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case entry, ok := <-ch:
+			if !ok {
+				return
+			}
+			b, _ := json.Marshal(entry)
+			fmt.Fprintf(w, "data: %s\n\n", b)
+			flusher.Flush()
+		}
+	}
+}
+
+// logRecentHandler returns the last N buffered log entries as JSON.
+func logRecentHandler(w http.ResponseWriter, r *http.Request) {
+	n := 200
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			n = parsed
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(logHub.recent(n))
+}
+
 func main() {
 	groqAPIKey = os.Getenv("GROQ_API_KEY")
 	hermesAPIURL = strings.TrimRight(os.Getenv("HERMES_API_URL"), "/")
@@ -872,6 +1031,11 @@ func main() {
 	}
 	userStore = store
 
+	logHub = &logHubType{
+		subs: make(map[chan logEntry]struct{}),
+	}
+	logger.Info("log hub initialized")
+
 	corsOrigins = parseOriginList(os.Getenv("CORS_ORIGIN") + "," + os.Getenv("FRONTEND_ORIGIN"))
 	if len(corsOrigins) == 0 {
 		corsOrigins = []string{"http://localhost:3000", "http://127.0.0.1:3000"}
@@ -894,6 +1058,9 @@ func main() {
 	mux.HandleFunc("/auth/me", requireAuth(meHandler))
 	mux.HandleFunc("/ws", requireAuth(wsHandler))
 	mux.HandleFunc("/ws/voice", requireAuth(wsHandler))
+
+	mux.HandleFunc("/logs/stream", logStreamHandler)
+	mux.HandleFunc("/logs/recent", logRecentHandler)
 
 	mux.Handle("/src/", http.StripPrefix("/src", http.FileServer(http.Dir(srcDir))))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

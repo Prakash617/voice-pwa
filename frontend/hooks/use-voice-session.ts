@@ -73,6 +73,7 @@ export function useVoiceSession() {
   const [isBackground, setIsBackground] = useState(false);
   const [isOnline, setIsOnline] = useState(true);
   const [audioLevel, setAudioLevel] = useState(0);
+  const [pttDraft, setPttDraft] = useState("");
 
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [canInstall, setCanInstall] = useState(false);
@@ -94,6 +95,7 @@ export function useVoiceSession() {
   const vadSpeakingRef = useRef(false);
   const isPlayingRef = useRef(false);
   const unmountedRef = useRef(false);
+  const pttPendingRef = useRef(false);
 
   const engineRef = useRef<VoiceAudioEngine | null>(null);
   const connectWsRef = useRef<(() => void) | null>(null);
@@ -191,6 +193,14 @@ export function useVoiceSession() {
         }
         case "transcript": {
           const ts = new Date().toISOString();
+          // Push-to-Talk commits land here too; if a PTT commit is pending, stash
+          // the transcript into a review draft instead of auto-posting to chat.
+          // Hands-free VAD commits bypass this flag and auto-send as before.
+          if (pttPendingRef.current && msg.role === "user") {
+            pttPendingRef.current = false;
+            setPttDraft(msg.text || "");
+            break;
+          }
           if (msg.role === "user") {
             activeAssistantIdRef.current = null;
             appendAndPersist({
@@ -607,6 +617,13 @@ export function useVoiceSession() {
     [appendAndPersist, sendJson]
   );
 
+  const sendPttDraft = useCallback(async () => {
+    const text = pttDraft.trim();
+    if (!text) return;
+    setPttDraft("");
+    await sendTextMessage(text);
+  }, [pttDraft, sendTextMessage]);
+
   const approveCommand = useCallback(
     (msgId: string, runId: string, requestId: string, choice: string) => {
       sendJson({
@@ -770,6 +787,7 @@ export function useVoiceSession() {
     async (e: React.PointerEvent<HTMLButtonElement>) => {
       e.preventDefault();
       e.currentTarget.setPointerCapture?.(e.pointerId);
+      pttPendingRef.current = false;
       if (handsFreeRef.current) {
         if (
           isPlayingRef.current ||
@@ -795,6 +813,7 @@ export function useVoiceSession() {
       if (handsFreeRef.current) return;
       const heldMs = performance.now() - pointerDownAtRef.current;
       if (wasCapturingOnDownRef.current || heldMs >= 250) {
+        pttPendingRef.current = true; // incoming transcript is PTT -> draft
         stopManualCapture(true);
       }
     },
@@ -803,6 +822,7 @@ export function useVoiceSession() {
 
   const handlePttPointerCancel = useCallback(() => {
     if (!handsFreeRef.current && manualCapturingRef.current) {
+      pttPendingRef.current = true; // incoming transcript is PTT -> draft
       stopManualCapture(true);
     }
   }, [stopManualCapture]);
@@ -1127,6 +1147,9 @@ export function useVoiceSession() {
     handlePttPointerDown,
     handlePttPointerUp,
     handlePttPointerCancel,
+    pttDraft,
+    setPttDraft,
+    sendPttDraft,
     installPwa,
     applySwUpdate,
     dismissUpdate,
