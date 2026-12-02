@@ -17,10 +17,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-webauthn/webauthn/protocol"
+	webauthn "github.com/go-webauthn/webauthn/webauthn"
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
-	webauthn "github.com/go-webauthn/webauthn/webauthn"
-	"github.com/go-webauthn/webauthn/protocol"
 )
 
 const (
@@ -46,8 +46,8 @@ type user struct {
 	PasswordHash string    `json:"passwordHash"`
 	CreatedAt    time.Time `json:"createdAt"`
 	// WebAuthn credentials for biometric/passkey login
-	WebauthnID     []byte `json:"webauthnId"`
-	Credentials    string `json:"credentials"` // JSON-encoded []webauthn.Credential
+	WebauthnID  []byte `json:"webauthnId"`
+	Credentials string `json:"credentials"` // JSON-encoded []webauthn.Credential
 }
 
 type publicUser struct {
@@ -460,18 +460,61 @@ type webAuthnPending struct {
 	email   string
 }
 
+const (
+	defaultWebAuthnSessionTTL = 5 * time.Minute
+	webAuthnSessionSweepEvery = 30 * time.Second
+)
+
 type webAuthnSessionStore struct {
 	mu       sync.RWMutex
 	sessions map[string]*webAuthnPending
+	ttl      time.Duration
+}
+
+func webAuthnSessionTTLFromEnv() time.Duration {
+	if raw := os.Getenv("WEBAUTHN_SESSION_TTL"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return defaultWebAuthnSessionTTL
 }
 
 func newWebAuthnSessionStore() *webAuthnSessionStore {
-	return &webAuthnSessionStore{sessions: make(map[string]*webAuthnPending)}
+	ss := &webAuthnSessionStore{
+		sessions: make(map[string]*webAuthnPending),
+		ttl:      webAuthnSessionTTLFromEnv(),
+	}
+	go ss.sweepLoop()
+	return ss
+}
+
+func (ss *webAuthnSessionStore) sweepLoop() {
+	ticker := time.NewTicker(webAuthnSessionSweepEvery)
+	defer ticker.Stop()
+	for range ticker.C {
+		ss.sweepExpired()
+	}
+}
+
+func (ss *webAuthnSessionStore) sweepExpired() {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	now := time.Now()
+	for key, s := range ss.sessions {
+		if now.After(s.expires) {
+			delete(ss.sessions, key)
+		}
+	}
 }
 
 func (ss *webAuthnSessionStore) store(key string, data []byte, userID, email string) {
+	ttl := ss.ttl
+	if ttl <= 0 {
+		ttl = defaultWebAuthnSessionTTL
+	}
 	ss.mu.Lock()
-	ss.sessions[key] = &webAuthnPending{data: data, expires: time.Now().Add(5 * time.Minute), userID: userID, email: email}
+	ss.sessions[key] = &webAuthnPending{data: data, expires: time.Now().Add(ttl), userID: userID, email: email}
 	ss.mu.Unlock()
 }
 
@@ -488,7 +531,7 @@ func (ss *webAuthnSessionStore) consume(key string) (*webAuthnPending, bool) {
 }
 
 var (
-	wauthn        *webauthn.WebAuthn
+	wauthn         *webauthn.WebAuthn
 	wauthnSessions = newWebAuthnSessionStore()
 )
 
@@ -497,12 +540,12 @@ func configureWebAuthn(rpID, rpOrigins, rpDisplayName string) error {
 		return nil // WebAuthn not configured
 	}
 	w, err := webauthn.New(&webauthn.Config{
-		RPID:             rpID,
-		RPOrigins:        parseOriginList(rpOrigins),
-		RPDisplayName:    rpDisplayName,
+		RPID:          rpID,
+		RPOrigins:     parseOriginList(rpOrigins),
+		RPDisplayName: rpDisplayName,
 		AuthenticatorSelection: protocol.AuthenticatorSelection{
-			RequireResidentKey:      ptr(false),
-			UserVerification:        protocol.VerificationPreferred,
+			RequireResidentKey: ptr(false),
+			UserVerification:   protocol.VerificationPreferred,
 		},
 	})
 	if err != nil {
@@ -527,14 +570,14 @@ func userToWebauthn(u user) webAuthnUser {
 }
 
 type webAuthnUser struct {
-	id            []byte
-	name          string
-	displayName   string
-	credentials   []webauthn.Credential
+	id          []byte
+	name        string
+	displayName string
+	credentials []webauthn.Credential
 }
 
-func (u webAuthnUser) WebAuthnID() []byte { return u.id }
-func (u webAuthnUser) WebAuthnName() string { return u.name }
+func (u webAuthnUser) WebAuthnID() []byte          { return u.id }
+func (u webAuthnUser) WebAuthnName() string        { return u.name }
 func (u webAuthnUser) WebAuthnDisplayName() string { return u.displayName }
 func (u webAuthnUser) WebAuthnCredentials() []webauthn.Credential {
 	if u.credentials == nil {
@@ -571,7 +614,7 @@ type webauthnRegisterStartResponse struct {
 }
 
 type webauthnRegisterFinishRequest struct {
-	Email       string `json:"email"`
+	Email        string `json:"email"`
 	ChallengeKey string `json:"challengeKey"`
 	Credential   string `json:"credential"`
 }
@@ -581,12 +624,12 @@ type webauthnLoginStartRequest struct {
 }
 
 type webauthnLoginStartResponse struct {
-	ChallengeKey string                    `json:"challengeKey"`
+	ChallengeKey string                       `json:"challengeKey"`
 	Options      protocol.CredentialAssertion `json:"options"`
 }
 
 type webauthnLoginFinishRequest struct {
-	Email       string `json:"email"`
+	Email        string `json:"email"`
 	ChallengeKey string `json:"challengeKey"`
 	Credential   string `json:"credential"`
 }
@@ -616,8 +659,8 @@ func webauthnRegisterStartHandler(w http.ResponseWriter, r *http.Request) {
 
 	creation, session, err := wauthn.BeginRegistration(wu,
 		webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
-			RequireResidentKey:      ptr(false),
-			UserVerification:        protocol.VerificationPreferred,
+			RequireResidentKey: ptr(false),
+			UserVerification:   protocol.VerificationPreferred,
 		}),
 	)
 	if err != nil {
