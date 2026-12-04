@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Register — Hermes Voice</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; background: #0b0f17; color: #e2e8f0; font: 15px/1.45 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    body { display: flex; align-items: center; justify-content: center; }
+    .card { background: #121826; border: 1px solid #1e293b; border-radius: 12px; padding: 32px 28px; width: 100%; max-width: 360px; }
+    h2 { margin-bottom: 20px; font-size: 18px; }
+    label { display: block; font-size: 13px; color: #94a3b8; margin-bottom: 6px; }
+    input { width: 100%; padding: 10px 12px; margin-bottom: 14px; border-radius: 8px; border: 1px solid #334155; background: #0b0f17; color: #e2e8f0; font-size: 14px; }
+    input:focus { outline: none; border-color: #38bdf8; }
+    button { width: 100%; padding: 10px; border-radius: 8px; border: none; background: #38bdf8; color: #0b0f17; font-weight: 600; font-size: 14px; cursor: pointer; }
+    button:hover { background: #7dd3fc; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    .error { color: #ef4444; font-size: 12px; margin-top: 8px; min-height: 16px; }
+    .link { text-align: center; margin-top: 16px; font-size: 13px; color: #94a3b8; }
+    .link a { color: #38bdf8; text-decoration: none; }
+    .link a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Create an account</h2>
+    <form id="registerForm">
+      <label for="email">Email</label>
+      <input type="email" id="email" name="email" placeholder="you@example.com" required />
+      <label for="password">Password</label>
+      <input type="password" id="password" name="password" placeholder="••••••••" required />
+      <div id="error" class="error"></div>
+      <button type="submit" id="submitBtn">Register</button>
+    </form>
+    <div class="link">
+      Already have an account? <a href="/login.html">Log in</a>
+    </div>
+  </div>
+  <script>
+    const form = document.getElementById('registerForm');
+    const error = document.getElementById('error');
+    const btn = document.getElementById('submitBtn');
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      error.textContent = '';
+      btn.disabled = true;
+      btn.textContent = 'Registering...';
+
+      try {
+        const res = await fetch('/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: document.getElementById('email').value,
+            password: document.getElementById('password').value,
+          }),
+        });
+
+        const data = await res.json();
+
+        if (!res.ok) {
+          error.textContent = data.error || 'Registration failed';
+          return;
+        }
+
+        localStorage.setItem('voice-pwa-token', data.token);
+        window.location.href = '/';
+      } catch (err) {
+        error.textContent = 'Network error. Try again.';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Register';
+      }
+    });
+  </script>
+</body>
+</html>

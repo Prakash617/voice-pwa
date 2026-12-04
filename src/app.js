@@ -667,7 +667,8 @@ function connectWs() {
     return;
   }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const socket = new WebSocket(`${proto}//${location.host}/ws/voice`);
+  const token = localStorage.getItem('voice-pwa-token');
+  const socket = new WebSocket(`${proto}//${location.host}/ws/voice?token=${token || ''}`);
   socket.binaryType = 'arraybuffer';
   ws = socket;
   setConnection('', 'Connecting');

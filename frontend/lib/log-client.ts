@@ -69,7 +69,8 @@ export async function fetchRecentLogs(limit = 200): Promise<LogEntry[]> {
   try {
     const res = await fetch(getRecentUrl(limit), { credentials: "include" });
     if (!res.ok) return [];
-    return (await res.json()) as LogEntry[];
+    const data = await res.json();
+    return Array.isArray(data) ? data : [];
   } catch {
     return [];
   }

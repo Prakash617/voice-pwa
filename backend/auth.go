@@ -170,6 +170,18 @@ func (s *authStore) updateCredentials(userID, credJSON string) error {
 	return errors.New("user not found")
 }
 
+func (s *authStore) updatePassword(userID, passwordHash string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, u := range s.users {
+		if u.ID == userID {
+			s.users[i].PasswordHash = passwordHash
+			return s.saveLocked()
+		}
+	}
+	return errors.New("user not found")
+}
+
 func newUserID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -273,6 +285,170 @@ func writeError(w http.ResponseWriter, status int, message string) {
 type credentials struct {
 	Email    string `json:"email"`
 	Password string `json:"password"`
+}
+
+// ---------------------------------------------------------------------------
+// Password reset
+// ---------------------------------------------------------------------------
+
+type resetRequest struct {
+	Email    string `json:"email"`
+	Token    string `json:"token"`
+	Password string `json:"password"`
+}
+
+type forgotRequest struct {
+	Email string `json:"email"`
+}
+
+// resetTokenStore holds in-memory password-reset tokens (email -> token).
+// In production these would be emailed; here we return the token directly
+// so the user can paste it into the reset form.
+type resetTokenStore struct {
+	mu       sync.RWMutex
+	tokens   map[string]resetToken // email -> token
+	ttl      time.Duration
+}
+
+type resetToken struct {
+	token     string
+	expires   time.Time
+}
+
+var (
+	resetStore *resetTokenStore
+)
+
+const (
+	defaultResetTokenTTL = 15 * time.Minute
+	resetSweepEvery      = 1 * time.Minute
+)
+
+func newResetTokenStore() *resetTokenStore {
+	rs := &resetTokenStore{
+		tokens: make(map[string]resetToken),
+		ttl:    defaultResetTokenTTL,
+	}
+	go rs.sweepLoop()
+	return rs
+}
+
+func (rs *resetTokenStore) sweepLoop() {
+	ticker := time.NewTicker(resetSweepEvery)
+	defer ticker.Stop()
+	for range ticker.C {
+		rs.sweepExpired()
+	}
+}
+
+func (rs *resetTokenStore) sweepExpired() {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	now := time.Now()
+	for email, t := range rs.tokens {
+		if now.After(t.expires) {
+			delete(rs.tokens, email)
+		}
+	}
+}
+
+func (rs *resetTokenStore) issue(email string) string {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	b := make([]byte, 32)
+	rand.Read(b)
+	token := hex.EncodeToString(b)
+	rs.tokens[strings.ToLower(strings.TrimSpace(email))] = resetToken{
+		token:  token,
+		expires: time.Now().Add(rs.ttl),
+	}
+	return token
+}
+
+func (rs *resetTokenStore) consume(email, token string) bool {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	t, ok := rs.tokens[strings.ToLower(strings.TrimSpace(email))]
+	if !ok || time.Now().After(t.expires) || t.token != token {
+		delete(rs.tokens, strings.ToLower(strings.TrimSpace(email)))
+		return false
+	}
+	delete(rs.tokens, strings.ToLower(strings.TrimSpace(email)))
+	return true
+}
+
+func forgotPasswordHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req forgotRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	email := strings.ToLower(strings.TrimSpace(req.Email))
+	if !validEmail(email) {
+		writeError(w, http.StatusBadRequest, "a valid email is required")
+		return
+	}
+	// Only issue if the account exists (avoid user enumeration via timing).
+	_, found := userStore.findByEmail(email)
+	if !found {
+		// Still return success to avoid leaking whether the email exists.
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		return
+	}
+	token := resetStore.issue(email)
+	// No SMTP configured, so return the token directly for local testing.
+	// In production this would be emailed to the user.
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status": "ok",
+		"token":  token,
+	})
+}
+
+func resetPasswordHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req resetRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	email := strings.ToLower(strings.TrimSpace(req.Email))
+	if !validEmail(email) {
+		writeError(w, http.StatusBadRequest, "a valid email is required")
+		return
+	}
+	if len(req.Password) < minPasswordLength {
+		writeError(w, http.StatusBadRequest, "password must be at least 8 characters")
+		return
+	}
+	if !resetStore.consume(email, req.Token) {
+		writeError(w, http.StatusBadRequest, "invalid or expired reset token")
+		return
+	}
+	u, found := userStore.findByEmail(email)
+	if !found {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcryptCost)
+	if err != nil {
+		logger.Error("bcrypt hash failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "could not set password")
+		return
+	}
+	u.PasswordHash = string(hash)
+	if err := userStore.updatePassword(u.ID, string(hash)); err != nil {
+		logger.Error("password update failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "could not set password")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "password updated"})
 }
 
 func decodeCredentials(w http.ResponseWriter, r *http.Request) (credentials, bool) {

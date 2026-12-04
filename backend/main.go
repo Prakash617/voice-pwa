@@ -133,7 +133,7 @@ func (h *logHubType) recent(n int) []logEntry {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	if h.bufCount == 0 {
-		return nil
+		return []logEntry{}
 	}
 	n = min(n, h.bufCount)
 	out := make([]logEntry, 0, n)
@@ -1030,6 +1030,7 @@ func main() {
 		os.Exit(1)
 	}
 	userStore = store
+	resetStore = newResetTokenStore()
 
 	_ = configureWebAuthnFromEnv()
 
@@ -1058,6 +1059,8 @@ func main() {
 	mux.HandleFunc("/auth/register", registerHandler)
 	mux.HandleFunc("/auth/login", loginHandler)
 	mux.HandleFunc("/auth/me", requireAuth(meHandler))
+	mux.HandleFunc("/auth/forgot-password", forgotPasswordHandler)
+	mux.HandleFunc("/auth/reset-password", resetPasswordHandler)
 	mux.HandleFunc("/auth/webauthn/register/start", webauthnRegisterStartHandler)
 	mux.HandleFunc("/auth/webauthn/register/finish", webauthnRegisterFinishHandler)
 	mux.HandleFunc("/auth/webauthn/login/start", webauthnLoginStartHandler)

@@ -43,7 +43,7 @@ export function LiveLogsDrawer() {
   useEffect(() => {
     (async () => {
       const recent = await fetchRecentLogs(200);
-      setLogs(recent);
+      setLogs(Array.isArray(recent) ? recent : []);
     })();
     connectLogs();
     esRef.current = onLog((entry) => {

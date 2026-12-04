@@ -204,3 +204,52 @@ export async function webauthnLoginFinish(
   }
   return res.json();
 }
+
+export interface ForgotPasswordResponse {
+  status: string;
+  token?: string;
+}
+
+export interface ResetPasswordResponse {
+  status: string;
+}
+
+export async function forgotPassword(
+  email: string
+): Promise<ForgotPasswordResponse> {
+  const res = await fetch(`${API_BASE}/auth/forgot-password`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email }),
+  });
+  if (!res.ok) {
+    const err = await res
+      .json()
+      .catch(() => ({ error: "Reset request failed" }));
+    throw new AuthError(err.error || "Reset request failed", res.status);
+  }
+  return res.json();
+}
+
+export async function resetPassword({
+  email,
+  token,
+  password,
+}: {
+  email: string;
+  token: string;
+  password: string;
+}): Promise<ResetPasswordResponse> {
+  const res = await fetch(`${API_BASE}/auth/reset-password`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, token, password }),
+  });
+  if (!res.ok) {
+    const err = await res
+      .json()
+      .catch(() => ({ error: "Password reset failed" }));
+    throw new AuthError(err.error || "Password reset failed", res.status);
+  }
+  return res.json();
+}
